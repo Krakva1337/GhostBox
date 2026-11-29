@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../core/core_process.dart';
@@ -12,7 +13,6 @@ import '../models/server_profile.dart';
 /// the desktop sing-box executable as a child process.
 class AndroidVpnBackend implements VpnBackend {
   static const _channel = MethodChannel('app.ghostbox.ghostbox/vpn');
-  late CoreProcessBackend _configBuilder;
 
   Map<String, dynamic> _stringKeyedMap(Object? value) {
     if (value is! Map) {
@@ -37,7 +37,6 @@ class AndroidVpnBackend implements VpnBackend {
   CoreSettings settings = const CoreSettings();
   int _readLogCount = 0;
   DateTime? _connectedAt;
-  bool _hasRecentNativeStopAcknowledgement = false;
   int? _xrayBridgeSocksPort;
 
   Duration get uptime {
@@ -140,47 +139,24 @@ class AndroidVpnBackend implements VpnBackend {
   @override
   Future<void> connect(String profileJson) async {
     if (state == VpnState.connected || state == VpnState.connecting) return;
-    // Consume this exactly once. A newly created backend, or a previous stop
-    // without a complete native acknowledgement, still performs orphan cleanup.
-    final skipCleanup = _hasRecentNativeStopAcknowledgement;
-    _hasRecentNativeStopAcknowledgement = false;
     state = VpnState.connecting;
     lastError = null;
     try {
       final profile = ServerProfile.fromJson(
         _stringKeyedMap(jsonDecode(profileJson)),
       );
-      if (!skipCleanup) {
-        await _channel
-            .invokeMethod<void>('cleanupVpnBeforeConnect')
-            .timeout(const Duration(seconds: 9));
-      }
       final coreName = settings.core == 'xray' ? 'xray' : 'sing-box';
       if (coreName == 'xray') {
         await _connectXrayThroughSingBox(profile);
         return;
       }
-      _configBuilder = CoreProcessBackend(
-        name: coreName,
-        executable: '',
-        configPath: 'vendor/config/$coreName.json',
+      final config = await compute(
+        _encodeSingBoxConfig,
+        (profile, settings.forCoreConfig()),
+        debugLabel: 'GhostBox Android sing-box config',
       );
-      _configBuilder.settings = settings.copyWith(
-        core: coreName,
-        // Android's VPN permission is granted through VpnService and the
-        // system tunnel is mandatory for device-wide routing.
-        connectionMode: 'tun',
-      );
-      final config = _configBuilder.makeConfig(profile);
-      // VpnService protects the core's outbound sockets; sing-box's automatic
-      // desktop interface picker has no Android interface index to discover.
-      final routeValue = config['route'];
-      if (routeValue is Map) {
-        config['route'] = _stringKeyedMap(routeValue)
-          ..remove('auto_detect_interface');
-      }
       await _channel.invokeMethod<void>('startVpn', {
-        'config': const JsonEncoder.withIndent('  ').convert(config),
+        'config': config,
         'profileName': profile.name,
         'memoryMb': settings.memoryMb,
         'core': coreName,
@@ -241,13 +217,23 @@ class AndroidVpnBackend implements VpnBackend {
   }
 
   Future<void> _connectXrayThroughSingBox(ServerProfile profile) async {
-    final endpointExclusions = await _resolveXrayEndpointExclusions(profile);
     final socksPort = await _ensureXrayBridgeSocksPort();
-    final xrayConfig = _buildXrayProxyConfig(profile, socksPort);
+    final configs = await Future.wait([
+      _resolveXrayEndpointExclusions(profile).then((exclusions) => compute(
+            _encodeXrayBridgeConfig,
+            (settings.forCoreConfig(), socksPort, exclusions),
+            debugLabel: 'GhostBox Android TUN bridge config',
+          )),
+      compute(
+        _encodeXrayProxyConfig,
+        (profile, settings, socksPort),
+        debugLabel: 'GhostBox Android Xray config',
+      ),
+    ]);
 
     try {
       await _channel.invokeMethod<void>('startVpn', {
-        'config': const JsonEncoder.withIndent('  ').convert(xrayConfig),
+        'config': configs[1],
         'profileName': profile.name,
         'memoryMb': settings.memoryMb,
         'core': 'xray',
@@ -255,13 +241,8 @@ class AndroidVpnBackend implements VpnBackend {
       }).timeout(const Duration(seconds: 20));
       await _waitForXrayProxy();
 
-      final singBoxConfig = _buildXrayBridgeTunConfig(
-        profile,
-        socksPort: socksPort,
-        endpointExclusions: endpointExclusions,
-      );
       await _channel.invokeMethod<void>('startVpn', {
-        'config': const JsonEncoder.withIndent('  ').convert(singBoxConfig),
+        'config': configs[0],
         'profileName': profile.name,
         'memoryMb': settings.memoryMb,
         'core': 'sing-box',
@@ -317,6 +298,7 @@ class AndroidVpnBackend implements VpnBackend {
         // Keep Xray as the SOCKS -> VLESS/XHTTP upstream and clear Android
         // package selectors (which Xray cannot implement).
         routing: 'proxy',
+        sniffingEnabled: false,
         directDomains: const [],
         proxyDomains: const [],
         directPresetIds: const [],
@@ -345,7 +327,7 @@ class AndroidVpnBackend implements VpnBackend {
       'protocol': 'socks',
       'settings': {'auth': 'noauth', 'udp': true},
       'sniffing': {
-        'enabled': settings.sniffingEnabled,
+        'enabled': false,
         'destOverride': ['http', 'tls', 'quic'],
         'routeOnly': true,
       },
@@ -353,8 +335,7 @@ class AndroidVpnBackend implements VpnBackend {
     return config;
   }
 
-  Map<String, dynamic> _buildXrayBridgeTunConfig(
-    ServerProfile profile, {
+  Map<String, dynamic> _buildXrayBridgeTunConfig({
     required int socksPort,
     required List<String> endpointExclusions,
   }) {
@@ -449,7 +430,7 @@ class AndroidVpnBackend implements VpnBackend {
 
   @override
   Future<void> disconnect() async {
-    await _stopVpnBestEffort(recordReconnectAcknowledgement: true);
+    await _stopVpnBestEffort();
     state = VpnState.disconnected;
     lastError = null;
     _connectedAt = null;
@@ -461,9 +442,7 @@ class AndroidVpnBackend implements VpnBackend {
     _xrayBridgeSocksPort = null;
   }
 
-  Future<void> _stopVpnBestEffort(
-      {bool recordReconnectAcknowledgement = false}) async {
-    var fullyAcknowledged = false;
+  Future<void> _stopVpnBestEffort() async {
     try {
       await _channel
           .invokeMethod<void>('stopVpn')
@@ -484,7 +463,6 @@ class AndroidVpnBackend implements VpnBackend {
           if (stopComplete &&
               nativeState == 'disconnected' &&
               xrayState == 'disconnected') {
-            fullyAcknowledged = true;
             break;
           }
         } on Object {
@@ -497,12 +475,41 @@ class AndroidVpnBackend implements VpnBackend {
       // Always clear the local spinner even if Android does not acknowledge
       // service shutdown; the native service has its own stop cleanup path.
     } finally {
-      if (recordReconnectAcknowledgement) {
-        _hasRecentNativeStopAcknowledgement = fullyAcknowledged;
-      }
       if (state != VpnState.connected) state = VpnState.disconnected;
       _connectedAt = null;
       _readLogCount = 0;
     }
   }
+}
+
+String _encodeSingBoxConfig((ServerProfile, CoreSettings) input) {
+  final (profile, settings) = input;
+  final builder = CoreProcessBackend(
+    name: 'sing-box',
+    executable: '',
+    configPath: 'vendor/config/sing-box.json',
+  )..settings = settings.copyWith(core: 'sing-box', connectionMode: 'tun');
+  final config = builder.makeConfig(profile);
+  // Android VpnService protects outbound sockets before they enter the TUN.
+  final route = config['route'];
+  if (route is Map) {
+    config['route'] = Map<String, dynamic>.from(route)
+      ..remove('auto_detect_interface');
+  }
+  return jsonEncode(config);
+}
+
+String _encodeXrayBridgeConfig((CoreSettings, int, List<String>) input) {
+  final (settings, port, exclusions) = input;
+  final backend = AndroidVpnBackend()..settings = settings;
+  return jsonEncode(backend._buildXrayBridgeTunConfig(
+    socksPort: port,
+    endpointExclusions: exclusions,
+  ));
+}
+
+String _encodeXrayProxyConfig((ServerProfile, CoreSettings, int) input) {
+  final (profile, settings, port) = input;
+  final backend = AndroidVpnBackend()..settings = settings;
+  return jsonEncode(backend._buildXrayProxyConfig(profile, port));
 }

@@ -154,6 +154,7 @@ class XrayVpnService : VpnService() {
         profileName: String,
         keepServiceOnFailure: Boolean = false,
     ) {
+        val startedNs = android.os.SystemClock.elapsedRealtimeNanos()
         var phase = "checking Android VPN permission"
         try {
             if (!proxyOnlyMode && VpnService.prepare(this) != null) {
@@ -170,6 +171,7 @@ class XrayVpnService : VpnService() {
             api.getMethod("setDNS", loadXrayApi("libXray.DialerController"), String::class.java)
                 .invoke(null, controller, "1.1.1.1:53")
 
+            val platformNs = android.os.SystemClock.elapsedRealtimeNanos()
             phase = "preparing the Xray configuration"
             val config = JSONObject(rawConfig)
             if (!proxyOnlyMode) {
@@ -188,6 +190,7 @@ class XrayVpnService : VpnService() {
                     ?: JSONObject().also { config.put("env", it) }
                 env.put("xray.tun.fd", tun!!.fd.toString())
             }
+            val configNs = android.os.SystemClock.elapsedRealtimeNanos()
             phase = "starting Xray core"
             val response = invoke("runXray", JSONObject().put("xrayJson", config.toString()))
             if (stopping) return
@@ -200,6 +203,7 @@ class XrayVpnService : VpnService() {
                 error("Xray returned without starting its core")
             }
 
+            val coreNs = android.os.SystemClock.elapsedRealtimeNanos()
             if (proxyOnlyMode) {
                 VpnStateStore.update(this) {
                     it.put("xrayProxyState", "connected").remove("xrayProxyError")
@@ -218,6 +222,12 @@ class XrayVpnService : VpnService() {
                     it.remove("startedAtMs")
                 }
             }
+            VpnStateStore.appendLog(
+                this,
+                "perf core=xray platform_and_dns_us=${(platformNs - startedNs) / 1000} " +
+                    "config_and_tun_us=${(configNs - platformNs) / 1000} " +
+                    "run_and_ipc_us=${(coreNs - configNs) / 1000}",
+            )
             VpnStateStore.appendLog(this, "Xray Android VPN started ($profileName)")
             getSystemService(NotificationManager::class.java)
                 .notify(notificationId(), createNotification(profileName, true))

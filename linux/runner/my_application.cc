@@ -3,9 +3,18 @@
 #include <flutter_linux/flutter_linux.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
+#ifdef GHOSTBOX_HAS_X11
+#include <X11/Xatom.h>
+#endif
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
+
+// Flutter added this public control after older supported Linux SDKs. Resolve
+// it weakly so those SDKs still build and use their default renderer behavior.
+extern "C" void fl_dart_project_set_enable_impeller(FlDartProject* project,
+                                                     gboolean enabled)
+    __attribute__((weak));
 
 static FlMethodChannel* app_icon_channel = nullptr;
 
@@ -120,40 +129,156 @@ static void set_app_icon(FlMethodChannel* channel, FlMethodCall* call,
   fl_method_call_respond_success(call, result, nullptr);
 }
 
-static gboolean window_state_event_cb(GtkWidget* widget,
-                                      GdkEventWindowState* event,
-                                      gpointer user_data) {
-  (void)widget;
-  const GdkWindowState visibility_changes = static_cast<GdkWindowState>(
-      GDK_WINDOW_STATE_ICONIFIED | GDK_WINDOW_STATE_WITHDRAWN);
-  if ((event->changed_mask & visibility_changes) == 0 ||
-      (event->new_window_state & visibility_changes) == 0) {
-    return FALSE;
-  }
+struct WindowVisibility {
+  GtkWidget* window;
+  FlMethodChannel* channel;
+  bool visible = true;
+#if defined(GDK_WINDOWING_X11) && defined(GHOSTBOX_HAS_X11)
+  GdkWindow* root = nullptr;
+  Atom current_desktop = None;
+  Atom window_desktop = None;
+  bool obscured = false;
+#endif
+};
 
-  // Flutter's Linux embedding reports AppLifecycleState.hidden when the
-  // window is minimized, which pauses the UI animation. Also ask Flutter to
-  // release cached assets so the hidden window retains less memory. This does
-  // not stop the engine or VPN core, and restoring the window rebuilds caches
-  // as needed.
-  FlView* view = FL_VIEW(user_data);
-  g_autoptr(FlValue) message = fl_value_new_map();
-  fl_value_set_string_take(message, "type",
-                           fl_value_new_string("memoryPressure"));
-  g_autoptr(FlJsonMessageCodec) codec = fl_json_message_codec_new();
-  g_autoptr(GError) error = nullptr;
-  g_autoptr(GBytes) bytes = fl_message_codec_encode_message(
-      FL_MESSAGE_CODEC(codec), message, &error);
-  if (bytes == nullptr) {
-    g_warning("Could not encode Flutter memory pressure message: %s",
-              error->message);
-    return FALSE;
-  }
+#if defined(GDK_WINDOWING_X11) && defined(GHOSTBOX_HAS_X11)
+static bool read_desktop(Display* display, Window window, Atom property,
+                         unsigned long* desktop) {
+  Atom type = None;
+  int format = 0;
+  unsigned long count = 0, remaining = 0;
+  unsigned char* data = nullptr;
+  const bool valid =
+      XGetWindowProperty(display, window, property, 0, 1, False, XA_CARDINAL,
+                         &type, &format, &count, &remaining, &data) == Success &&
+      type == XA_CARDINAL && format == 32 && count == 1 && data != nullptr;
+  if (valid) *desktop = *reinterpret_cast<unsigned long*>(data);
+  if (data != nullptr) XFree(data);
+  return valid;
+}
+#endif
 
-  fl_binary_messenger_send_on_channel(
-      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
-      "flutter/system", bytes, nullptr, nullptr, nullptr);
+static bool window_is_visible(WindowVisibility* state) {
+  // Flutter has to present a first frame before the runner maps the window.
+  GdkWindow* window = gtk_widget_get_window(state->window);
+  if (window == nullptr) return true;
+  if (gdk_window_get_state(window) &
+      (GDK_WINDOW_STATE_WITHDRAWN | GDK_WINDOW_STATE_ICONIFIED)) {
+    return false;
+  }
+#if defined(GDK_WINDOWING_X11) && defined(GHOSTBOX_HAS_X11)
+  if (state->root != nullptr) {
+    if (state->obscured) return false;
+    Display* display = GDK_WINDOW_XDISPLAY(window);
+    unsigned long current = 0, assigned = 0;
+    if (read_desktop(display, GDK_WINDOW_XID(state->root),
+                     state->current_desktop, &current) &&
+        read_desktop(display, GDK_WINDOW_XID(window),
+                     state->window_desktop, &assigned) &&
+        assigned != 0xffffffffUL && assigned != current) {
+      return false;
+    }
+  }
+#endif
+  return true;
+}
+
+static void publish_visibility(WindowVisibility* state) {
+  const bool visible = window_is_visible(state);
+  if (visible == state->visible) return;
+  state->visible = visible;
+  g_autoptr(FlValue) value = fl_value_new_bool(visible);
+  fl_method_channel_invoke_method(state->channel, "visibilityChanged", value,
+                                  nullptr, nullptr, nullptr);
+}
+
+static gboolean on_window_state(GtkWidget*, GdkEventWindowState*, gpointer data) {
+  publish_visibility(static_cast<WindowVisibility*>(data));
   return FALSE;
+}
+
+static void on_window_map(GtkWidget*, gpointer data) {
+  publish_visibility(static_cast<WindowVisibility*>(data));
+}
+
+#if defined(GDK_WINDOWING_X11) && defined(GHOSTBOX_HAS_X11)
+static GdkFilterReturn on_desktop_property(GdkXEvent* native, GdkEvent*,
+                                           gpointer data) {
+  auto* state = static_cast<WindowVisibility*>(data);
+  const auto* event = static_cast<const XEvent*>(native);
+  if (event->type == PropertyNotify &&
+      (event->xproperty.atom == state->current_desktop ||
+       event->xproperty.atom == state->window_desktop)) {
+    publish_visibility(state);
+  }
+  return GDK_FILTER_CONTINUE;
+}
+
+static gboolean on_window_visibility(GtkWidget*, GdkEventVisibility* event,
+                                      gpointer data) {
+  auto* state = static_cast<WindowVisibility*>(data);
+  if (state->root == nullptr) return FALSE;
+  state->obscured = event->state == GDK_VISIBILITY_FULLY_OBSCURED;
+  publish_visibility(state);
+  return FALSE;
+}
+#endif
+
+static void on_visibility_query(FlMethodChannel*, FlMethodCall* call,
+                                gpointer data) {
+  if (g_strcmp0(fl_method_call_get_name(call), "isVisible") != 0) {
+    fl_method_call_respond_not_implemented(call, nullptr);
+    return;
+  }
+  auto* state = static_cast<WindowVisibility*>(data);
+  g_autoptr(FlValue) value = fl_value_new_bool(window_is_visible(state));
+  fl_method_call_respond_success(call, value, nullptr);
+}
+
+static void destroy_visibility(GtkWidget* window, gpointer data) {
+  g_signal_handlers_disconnect_by_data(window, data);
+  auto* state = static_cast<WindowVisibility*>(data);
+#if defined(GDK_WINDOWING_X11) && defined(GHOSTBOX_HAS_X11)
+  if (state->root != nullptr) {
+    gdk_window_remove_filter(nullptr, on_desktop_property, state);
+    g_object_unref(state->root);
+  }
+#endif
+  fl_method_channel_set_method_call_handler(state->channel, nullptr, nullptr,
+                                            nullptr);
+  g_object_unref(state->channel);
+  delete state;
+}
+
+static void watch_window_visibility(GtkWidget* window, FlView* view) {
+  auto* state = new WindowVisibility{};
+  state->window = window;
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  state->channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "app.ghostbox.ghostbox/window_visibility", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(state->channel,
+                                            on_visibility_query, state, nullptr);
+#if defined(GDK_WINDOWING_X11) && defined(GHOSTBOX_HAS_X11)
+  GdkScreen* screen = gtk_widget_get_screen(window);
+  if (GDK_IS_X11_SCREEN(screen)) {
+    state->root = GDK_WINDOW(g_object_ref(gdk_screen_get_root_window(screen)));
+    Display* display = GDK_WINDOW_XDISPLAY(state->root);
+    state->current_desktop = XInternAtom(display, "_NET_CURRENT_DESKTOP", False);
+    state->window_desktop = XInternAtom(display, "_NET_WM_DESKTOP", False);
+    gdk_window_set_events(state->root, static_cast<GdkEventMask>(
+        gdk_window_get_events(state->root) | GDK_PROPERTY_CHANGE_MASK));
+    gdk_window_add_filter(nullptr, on_desktop_property, state);
+    gtk_widget_add_events(window, GDK_VISIBILITY_NOTIFY_MASK |
+                                  GDK_PROPERTY_CHANGE_MASK);
+    g_signal_connect(window, "visibility-notify-event",
+                     G_CALLBACK(on_window_visibility), state);
+  }
+#endif
+  g_signal_connect(window, "window-state-event", G_CALLBACK(on_window_state),
+                   state);
+  g_signal_connect(window, "map", G_CALLBACK(on_window_map), state);
+  g_signal_connect(window, "destroy", G_CALLBACK(destroy_visibility), state);
 }
 
 struct _MyApplication {
@@ -163,14 +288,14 @@ struct _MyApplication {
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
-// Called when first Flutter frame received.
-static void first_frame_cb(MyApplication* self, FlView* view) {
-  gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
-}
-
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  GList* windows = gtk_application_get_windows(GTK_APPLICATION(application));
+  if (windows != nullptr) {
+    gtk_window_present(GTK_WINDOW(windows->data));
+    return;
+  }
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
@@ -217,9 +342,27 @@ static void my_application_activate(GApplication* application) {
   gtk_window_set_resizable(window, TRUE);
   gtk_widget_set_size_request(GTK_WIDGET(window), 360, 480);
 
+#ifdef GDK_WINDOWING_X11
+  // The GTK OpenGL compositor can sample an old 1100x800 frame across a larger
+  // X11 window while it waits for the resized Flutter frame. This produces a
+  // repeated-tile artifact on some X11 setups. Prefer Flutter's software
+  // compositor there; keep an explicit user choice (including "opengl") and
+  // leave Wayland on its default shared-texture renderer.
+  if (g_getenv("FLUTTER_LINUX_RENDERER") == nullptr) {
+    GdkDisplay* display = gtk_widget_get_display(GTK_WIDGET(window));
+    if (display != nullptr && GDK_IS_X11_DISPLAY(display)) {
+      g_setenv("FLUTTER_LINUX_RENDERER", "software", FALSE);
+    }
+  }
+#endif
+
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
+  if (g_strcmp0(g_getenv("FLUTTER_LINUX_RENDERER"), "software") == 0 &&
+      fl_dart_project_set_enable_impeller != nullptr) {
+    fl_dart_project_set_enable_impeller(project, FALSE);
+  }
 
   FlView* view = fl_view_new(project);
   g_autoptr(FlStandardMethodCodec) icon_codec = fl_standard_method_codec_new();
@@ -238,16 +381,13 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 
-  // Show the window when Flutter renders.
-  // Requires the view to be realized so we can start rendering.
-  g_signal_connect_swapped(view, "first-frame", G_CALLBACK(first_frame_cb),
-                           self);
-  gtk_widget_realize(GTK_WIDGET(view));
-  g_signal_connect(window, "window-state-event",
-                   G_CALLBACK(window_state_event_cb), view);
-
+  watch_window_visibility(GTK_WIDGET(window), view);
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
+  // Map the GtkWindow before the first Flutter frame. Tiling WMs can give the
+  // mapped window different bounds from its requested size, so deferring the
+  // map until after the first frame starts the compositor with stale bounds.
+  gtk_widget_show(GTK_WIDGET(window));
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -277,10 +417,6 @@ static gboolean my_application_local_command_line(GApplication* application,
 
 // Implements GApplication::startup.
 static void my_application_startup(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application startup.
-
   G_APPLICATION_CLASS(my_application_parent_class)->startup(application);
 }
 

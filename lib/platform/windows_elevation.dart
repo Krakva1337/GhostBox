@@ -1,55 +1,38 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:flutter/services.dart';
 
 class WindowsElevation {
   static const _powerShell = 'powershell.exe';
 
-  static Future<bool> isElevated() async {
-    final result = await Process.run(
-      _powerShell,
-      const [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        r"([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
-      ],
-      runInShell: false,
-    );
-    return result.exitCode == 0 && result.stdout.toString().trim() == 'True';
-  }
+  static const _channel = MethodChannel('app.ghostbox.ghostbox/core_lifecycle');
 
-  /// Starts a second copy with the standard Windows UAC prompt. The caller
-  /// persists any one-shot action before relaunching.
+  static Future<bool> isElevated() async =>
+      await _channel.invokeMethod<bool>('isElevated') == true;
+
+  /// Relaunches the current executable with Windows UAC for TUN/firewall work.
   static Future<void> relaunchElevated() async {
-    final executable = Platform.resolvedExecutable;
-    final escaped = executable.replaceAll("'", "''");
-    final script = File(
-      '${Directory.systemTemp.path}${Platform.pathSeparator}ghostbox-elevate-${pid}.ps1',
-    );
-    await script
-        .writeAsString("Start-Process -FilePath '$escaped' -Verb RunAs\n");
-    try {
-      final result = await Process.run(
+    final executable = Platform.resolvedExecutable.replaceAll("'", "''");
+    final script =
+        "Start-Process -FilePath '$executable' -Verb RunAs -ErrorAction Stop";
+    final command = base64Encode([
+      for (final unit in script.codeUnits) ...[unit & 255, unit >> 8],
+    ]);
+    final args = [
+      '-NoProfile',
+      '-NonInteractive',
+      '-EncodedCommand',
+      command,
+    ];
+    final result = await Process.run(_powerShell, args, runInShell: false);
+    if (result.exitCode != 0) {
+      throw ProcessException(
         _powerShell,
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
-          script.path
-        ],
-        runInShell: false,
+        const ['Start-Process', '-Verb', 'RunAs'],
+        result.stderr.toString().trim(),
+        result.exitCode,
       );
-      if (result.exitCode != 0) {
-        throw ProcessException(
-          _powerShell,
-          ['-File', script.path],
-          result.stderr.toString().trim(),
-          result.exitCode,
-        );
-      }
-    } finally {
-      if (await script.exists()) await script.delete();
     }
   }
 }

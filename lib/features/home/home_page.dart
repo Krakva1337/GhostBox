@@ -5,7 +5,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart'
-    show kProfileMode, kReleaseMode, listEquals;
+    show ValueListenable, compute, kProfileMode, kReleaseMode, listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_selector/file_selector.dart';
@@ -56,7 +56,8 @@ import '../../widgets/ghost_menu.dart';
 import '../../widgets/smooth_scroll_controller.dart';
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, this.windowVisible});
+  final ValueListenable<bool>? windowVisible;
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -104,6 +105,8 @@ class _HomePageState extends State<HomePage>
   bool optimizedMode = false;
   bool reduceAnimations = false;
   bool _visualsVisible = true;
+  bool _lifecycleVisible = true;
+  bool _focused = true;
   bool showScrollIndicators = true;
   bool showWelcomeSetup = false;
   bool english = false;
@@ -129,6 +132,7 @@ class _HomePageState extends State<HomePage>
   final Set<String> _macUtunInterfacesBeforeConnect = <String>{};
   String? _activeMacUtunInterface;
   int? activeLocalPort;
+  int? _lastAutomaticLocalPort;
   SharedPreferences? prefs;
   List<ServerProfile> profiles = [];
   String? selectedId;
@@ -164,6 +168,7 @@ class _HomePageState extends State<HomePage>
   bool applyingReconnect = false;
   bool switchingServer = false;
   bool _connectionPreparationInProgress = false;
+  bool _disconnecting = false;
   String? activeProfileId;
   String? connectionIssue;
   bool _suppressAndroidVpnRecoveryPrompt = false;
@@ -187,6 +192,11 @@ class _HomePageState extends State<HomePage>
   final Set<String> collapsedSubscriptionInfo = <String>{};
   bool routeListOpen = false;
   String? routeListMode;
+  Future<void>? _bundledRoutingLists;
+  Future<void> _coreSettingsWrite = Future<void>.value();
+  Future<List<String>> _parseRouteList(String source) => source.length < 8192
+      ? Future.sync(() => RouteRuleList.parse(source))
+      : compute(RouteRuleList.parse, source, debugLabel: 'GhostBox split list');
   bool autoRefreshSubscriptions = true;
   bool autoUpdateApp = false;
   bool skipUpdateChecks = false;
@@ -248,6 +258,14 @@ class _HomePageState extends State<HomePage>
     }
   }
 
+  bool _windowsTunPrepared = false;
+
+  Future<void> _prepareWindowsTun() async {
+    if (_windowsTunPrepared) return;
+    await _cleanupWindowsCoreProcesses();
+    _windowsTunPrepared = true;
+  }
+
   ServerProfile? get selected =>
       profiles.where((p) => p.id == selectedId).firstOrNull;
   Set<String> get _groupedProfileIds => subscriptions
@@ -291,7 +309,9 @@ class _HomePageState extends State<HomePage>
   Duration _motion(Duration normal) {
     final speed = ThemeController.instance.transitionSpeed.clamp(.5, 1.5);
     final milliseconds = (normal.inMilliseconds / speed).round();
-    if (MediaQuery.disableAnimationsOf(context)) return Duration.zero;
+    if (optimizedMode || MediaQuery.disableAnimationsOf(context)) {
+      return Duration.zero;
+    }
     return reduceAnimations
         ? Duration(milliseconds: math.min(90, milliseconds))
         : Duration(milliseconds: milliseconds);
@@ -970,11 +990,12 @@ class _HomePageState extends State<HomePage>
         }
       });
     }
+    widget.windowVisible?.addListener(_updateVisualVisibility);
+    _visualsVisible = widget.windowVisible?.value ?? true;
     glow = AnimationController(
         vsync: this, duration: const Duration(milliseconds: 2200));
     ambientMotion =
-        AnimationController(vsync: this, duration: const Duration(seconds: 18))
-          ..repeat();
+        AnimationController(vsync: this, duration: const Duration(seconds: 18));
     _appLinkSubscription = AppLinks().uriLinkStream.listen(
           _receiveAppLink,
           onError: (Object error) =>
@@ -985,12 +1006,12 @@ class _HomePageState extends State<HomePage>
     }).catchError((Object error) {
       _recordAppLog('Не удалось прочитать ссылку GhostBox: $error');
     }));
-    unawaited(RoutingPreset.loadBundled().then((_) {
+    _bundledRoutingLists = RoutingPreset.loadBundled().then((_) {
       if (mounted) setState(() {});
     }).catchError((Object error) {
       _recordAppLog(
           'Не удалось загрузить встроенные списки маршрутизации: $error');
-    }));
+    });
     _load();
   }
 
@@ -1157,6 +1178,13 @@ class _HomePageState extends State<HomePage>
         _recordAppLog('Не удалось восстановить системный прокси: $error');
       }
     }
+    final rawCore = p.getString('coreSettings');
+    final savedCore = rawCore == null
+        ? null
+        : await (rawCore.length < 8192
+            ? Future.sync(() => _decodeCoreSettings(rawCore))
+            : compute(_decodeCoreSettings, rawCore,
+                debugLabel: 'GhostBox saved routing settings'));
     final saved = p.getString('profiles');
     final rows = saved == null
         ? <ServerProfile>[]
@@ -1189,7 +1217,7 @@ class _HomePageState extends State<HomePage>
       logMaxSizeMb = p.getInt('logMaxSizeMb') ?? 5;
       logCoreOutput = p.getBool('logCoreOutput') ?? true;
       animatedBackground = p.getBool('animatedBackground') ?? true;
-      optimizedMode = p.getBool('optimizedMode') ?? false;
+      optimizedMode = p.getBool('optimizedMode') ?? Platform.isLinux;
       reduceAnimations = p.getBool('reduceAnimations') ?? false;
       ThemeController.instance.setReducedMotion(reduceAnimations);
       showScrollIndicators = p.getBool('showScrollIndicators') ?? true;
@@ -1224,15 +1252,12 @@ class _HomePageState extends State<HomePage>
       skipUpdateChecks = p.getBool('skipUpdateChecks') ?? false;
       discordPresenceEnabled = p.getBool('discordPresenceEnabled') ?? false;
       selectedId = p.getString('selectedProfile') ?? rows.firstOrNull?.id;
-      final rawCore = p.getString('coreSettings');
-      coreSettings = rawCore == null
-          ? CoreSettings(
+      coreSettings = savedCore ??
+          CoreSettings(
               memoryMb: CoreSettings.clampMemoryMb(
                   p.getInt('memoryMb') ?? (Platform.isIOS ? 25 : 64)),
               autoConnect: p.getBool('autoConnect') ?? false,
-              pingMode: Platform.isAndroid || Platform.isIOS ? 'tcp' : 'proxy')
-          : CoreSettings.fromJson(
-              Map<String, dynamic>.from(jsonDecode(rawCore) as Map));
+              pingMode: Platform.isAndroid || Platform.isIOS ? 'tcp' : 'proxy');
       if (migrateDnsDefault && coreSettings.dns == 'system') {
         coreSettings = coreSettings.copyWith(dns: 'combined');
       }
@@ -1523,6 +1548,7 @@ class _HomePageState extends State<HomePage>
 
   void _syncAmbientMotion() {
     final enabled = _visualsVisible &&
+        _focused &&
         !showWelcomeSetup &&
         animatedBackground &&
         !reduceAnimations &&
@@ -1536,23 +1562,29 @@ class _HomePageState extends State<HomePage>
     }
   }
 
+  void _updateVisualVisibility() {
+    final visible = _lifecycleVisible && (widget.windowVisible?.value ?? true);
+    if (visible == _visualsVisible || !mounted) return;
+    setState(() => _visualsVisible = visible);
+    _syncAmbientMotion();
+    if (!visible) {
+      glow.stop();
+      _blurFilters.clear();
+    }
+    _startConnectedMonitoring();
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final wasVisible = _visualsVisible;
-    _visualsVisible = state == AppLifecycleState.resumed ||
+    _lifecycleVisible = state == AppLifecycleState.resumed ||
         state == AppLifecycleState.inactive;
-    _syncAmbientMotion();
-    if (wasVisible != _visualsVisible && mounted) {
-      if (!_visualsVisible) glow.stop();
+    final focused = state == AppLifecycleState.resumed || !Platform.isLinux;
+    final changedFocus = focused != _focused;
+    _focused = focused;
+    _updateVisualVisibility();
+    if (changedFocus && _visualsVisible && mounted) {
+      _syncAmbientMotion();
       setState(() {});
-      if (!_visualsVisible) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || _visualsVisible) return;
-          PaintingBinding.instance.imageCache
-            ..clear()
-            ..clearLiveImages();
-        });
-      }
     }
     if (state == AppLifecycleState.resumed && Platform.isAndroid) {
       unawaited(_refreshAndroidKillSwitchStatus());
@@ -1671,6 +1703,7 @@ class _HomePageState extends State<HomePage>
     homeScroll.dispose();
     settingsScroll.dispose();
     routingScroll.dispose();
+    widget.windowVisible?.removeListener(_updateVisualVisibility);
     routeListController.dispose();
     routeDomainController.dispose();
     _updateProgressNotifier.dispose();
@@ -1684,18 +1717,38 @@ class _HomePageState extends State<HomePage>
     super.dispose();
   }
 
-  Future<void> _toggle({bool allowDuringSwitch = false}) async {
+  Future<void> _toggle({
+    bool allowDuringSwitch = false,
+    ServerProfile? profile,
+    String? resolvedEndpoint,
+  }) async {
+    final actionTimer = Stopwatch()..start();
+    var previous = 0;
+    void stage(String stage) {
+      final elapsed = actionTimer.elapsedMicroseconds;
+      _recordAppLog(
+          'perf stage=$stage us=${elapsed - previous} total_us=$elapsed');
+      previous = elapsed;
+    }
+
     if (backend.state == VpnState.connecting ||
         _connectionPreparationInProgress ||
+        _disconnecting ||
         (switchingServer && !allowDuringSwitch)) return;
     if (backend.state == VpnState.connected) {
-      _recordAppLog('Отключено');
-      glow.stop();
-      await _disconnectActive();
-      activeProfileId = null;
-      await prefs?.remove('activeProfileId');
-      pendingReconnect = false;
-    } else if (selected != null) {
+      _disconnecting = true;
+      if (mounted) setState(() {});
+      try {
+        glow.stop();
+        await _disconnectActive();
+        activeProfileId = null;
+        await prefs?.remove('activeProfileId');
+        pendingReconnect = false;
+        _recordAppLog('Отключено');
+      } finally {
+        _disconnecting = false;
+      }
+    } else if ((profile ?? selected) case final attemptProfile?) {
       if ((Platform.isLinux || Platform.isWindows) &&
           coreSettings.killSwitchEnabled &&
           coreSettings.routing != 'proxy') {
@@ -1704,6 +1757,9 @@ class _HomePageState extends State<HomePage>
             'Turn off Kill Switch before split tunneling; it blocks direct rule routes.'));
         return;
       }
+      _connectionPreparationInProgress = true;
+      if (mounted) setState(() {});
+      stage('preparing');
       if (Platform.isWindows &&
           (coreSettings.connectionMode == 'tun' ||
               coreSettings.connectionMode == 'mixed')) {
@@ -1718,9 +1774,11 @@ class _HomePageState extends State<HomePage>
           await prefs?.setBool('connectAfterElevation', false);
           _message('Windows запрос прав администратора отменён: $error');
           return;
+        } finally {
+          _connectionPreparationInProgress = false;
+          if (mounted) setState(() {});
         }
       }
-      final attemptProfile = selected!;
       final attemptStarted = DateTime.now();
       final requestedCore = coreSettings.core;
       final androidXhttpUsesXray = Platform.isAndroid &&
@@ -1731,8 +1789,9 @@ class _HomePageState extends State<HomePage>
       // Keep sing-box as the Android TUN owner, but route this transport through
       // Xray to avoid the native sing-box crash seen while starting XHTTP nodes.
       final attemptCore = androidXhttpUsesXray ? 'xray' : requestedCore;
-      final attemptMode =
-          Platform.isAndroid ? 'tun' : coreSettings.connectionMode;
+      final attemptMode = Platform.isAndroid || Platform.isIOS
+          ? 'tun'
+          : coreSettings.connectionMode;
       _connectionPreparationInProgress = true;
       if (mounted) setState(() {});
       glow
@@ -1741,7 +1800,11 @@ class _HomePageState extends State<HomePage>
       try {
         connectionIssue = null;
         _recordAppLog('Подготовка подключения: очистка старых ресурсов');
-        await _cleanupWindowsCoreProcesses();
+        if (Platform.isWindows &&
+            (attemptMode == 'tun' || attemptMode == 'mixed')) {
+          await _prepareWindowsTun();
+        }
+        stage('stale_resources');
         final runtimeLocalPort = await _chooseLocalPort();
         activeLocalPort = runtimeLocalPort;
         if (Platform.isMacOS &&
@@ -1760,7 +1823,7 @@ class _HomePageState extends State<HomePage>
         if ((coreSettings.connectionMode == 'tun' ||
                 coreSettings.connectionMode == 'mixed') &&
             Platform.isLinux &&
-            !File('/dev/net/tun').existsSync()) {
+            !await File('/dev/net/tun').exists()) {
           throw const FormatException(
               'В системе не найден /dev/net/tun. Проверьте, что модуль TUN включён и устройство создано. Права на файл ядра это устройство не заменяют.');
         }
@@ -1780,6 +1843,12 @@ class _HomePageState extends State<HomePage>
         // sniffing and its own DNS reverse map. Resolving every rule here
         // through the system resolver delayed startup and produced stale CDN
         // addresses, so keep the saved rules as domains.
+        if ((coreSettings.routing == 'rules' &&
+                coreSettings.proxyPresetIds.isNotEmpty) ||
+            (coreSettings.routing == 'exclude' &&
+                coreSettings.directPresetIds.isNotEmpty)) {
+          await _bundledRoutingLists;
+        }
         final runtimeRouting = coreSettings;
         if (backend is AndroidVpnBackend) {
           (backend as AndroidVpnBackend).settings = runtimeRouting.copyWith(
@@ -1812,7 +1881,12 @@ class _HomePageState extends State<HomePage>
         if (usesXrayTunnelBridge) {
           runtimeProfile = await _resolveXrayTunnelProfile(runtimeProfile);
           process?.settings = runtimeRouting.copyWith(
-              connectionMode: 'proxy', localPort: runtimeLocalPort);
+              connectionMode: 'proxy',
+              // Sing-box owns split classification for the bridged TUN.
+              // Connections sent to Xray must always use its proxy outbound.
+              routing: 'proxy',
+              sniffingEnabled: false,
+              localPort: runtimeLocalPort);
           _recordAppLog(
               'TUN запускается через sing-box маршрутизатор и Xray upstream');
         } else {
@@ -1831,10 +1905,10 @@ class _HomePageState extends State<HomePage>
                 'Kill Switch работает только в режиме TUN или Mixed.');
           }
           final endpoint = await _armKillSwitchForProfile(runtimeProfile,
-              knownEndpoint:
-                  coreSettings.killSwitchProfileId == runtimeProfile.id
+              knownEndpoint: resolvedEndpoint ??
+                  (coreSettings.killSwitchProfileId == runtimeProfile.id
                       ? coreSettings.killSwitchEndpoint
-                      : null);
+                      : null));
           runtimeProfile = Platform.isLinux
               ? LinuxKillSwitch.withEndpoint(runtimeProfile, endpoint)
               : _pinProfileToKillSwitchEndpoint(runtimeProfile, endpoint);
@@ -1848,59 +1922,56 @@ class _HomePageState extends State<HomePage>
           _recordAppLog(
               'Kill Switch активен: разрешён TUN и endpoint выбранного VPN');
         }
+        stage('endpoint_and_firewall');
         runtimeProfile = await _withDeviceMetadata(runtimeProfile);
+        stage('profile_metadata');
         final activeCore = process;
         if (activeCore != null) _bindCoreRecoveryNotices(activeCore);
         _recordAppLog('Запуск ядра и проверка готовности интерфейса');
-        final connection = backend
-            .connect(jsonEncode(runtimeProfile.toJson()))
-            .timeout(Platform.isAndroid
-                ? const Duration(seconds: 120)
-                : const Duration(seconds: 90));
+        final connection = backend.connect(jsonEncode(runtimeProfile.toJson()));
         if (mounted) setState(() {});
         _syncMacTrayConnectionState();
         await connection;
-        await _collectAndroidCoreLogs();
+        stage('core_ready');
+        unawaited(_collectAndroidCoreLogs());
         _recordAppLog(
             'Процесс ядра запущен; проверяю маршрут и доступность сервера');
         if (usesXrayTunnelBridge) {
           await _startXrayTunnelBridge(runtimeProfile, runtimeRouting);
           xrayTunnelBridgeActive = true;
+          stage('xray_tun_bridge');
           _recordAppLog('Системный TUN-маршрут активен через sing-box');
         }
-        if (coreSettings.connectionMode == 'tun' ||
-            coreSettings.connectionMode == 'mixed') {
+        if (attemptMode == 'tun' || attemptMode == 'mixed') {
           await _waitForTunInterface();
-          _recordAppLog(Platform.isMacOS
-              ? 'TUN-интерфейс utun поднят'
-              : 'TUN-интерфейс ghostbox0 поднят');
+          _recordAppLog('Платформа подтвердила запуск TUN-интерфейса');
+          stage('tun_interface');
           await _verifyTunRoute('1.1.1.1');
-          try {
+          stage('tun_route');
+          if (coreSettings.routing != 'direct') {
             await _tunHttpsGet(
                 Duration(seconds: coreSettings.pingTimeoutSeconds + 2));
-            _recordAppLog(
-                'HTTPS и TLS-проверка системного маршрута TUN прошла');
-          } on Object catch (error) {
-            // Captive portals, provider filters and individual HTTPS probe
-            // hosts can reject TLS even when Windows installed the TUN route.
-            // Keep the tunnel up after the adapter and route have been
-            // verified; report the failed probe in the live connection log.
-            _recordAppLog(
-                'Предупреждение: TUN и маршрут активны, но HTTPS-проверка не прошла: $error');
+            stage('tun_https');
           }
         }
-        final hasSystemTunnel = coreSettings.connectionMode == 'tun' ||
-            coreSettings.connectionMode == 'mixed';
+        final hasSystemTunnel = attemptMode == 'tun' || attemptMode == 'mixed';
         if (coreSettings.routing != 'direct' && !hasSystemTunnel) {
           // The process is configured with the runtime port. This can differ
           // from the saved port when automatic port selection is enabled.
           await _proxyHttpGet(runtimeLocalPort,
               Duration(seconds: coreSettings.pingTimeoutSeconds + 2));
+          stage('proxy_https');
           _recordAppLog('Проверка HTTPS/TLS через прокси прошла');
         }
         if (coreSettings.connectionMode == 'system') {
           await systemProxy.enable(runtimeLocalPort);
         }
+        if (backend.state != VpnState.connected ||
+            (usesXrayTunnelBridge &&
+                tunnelBridgeBackend?.state != VpnState.connected)) {
+          throw StateError('Ядро остановилось во время проверки подключения.');
+        }
+        stage('ready');
         activeProfileId = attemptProfile.id;
         await prefs?.setString('activeProfileId', attemptProfile.id);
         pendingReconnect = false;
@@ -1915,6 +1986,8 @@ class _HomePageState extends State<HomePage>
             success: true,
             message: 'Подключение установлено');
       } catch (e) {
+        _windowsTunPrepared = false;
+        stage('connection_failed');
         _recordAppLog('Диагностика подключения: $e');
         final message = _connectionError(e);
         _recordAppLog('Ошибка подключения: $message');
@@ -1932,6 +2005,7 @@ class _HomePageState extends State<HomePage>
         if (mounted) {
           setState(() {});
           _message(message);
+          if (allowDuringSwitch) return;
           if (Platform.isAndroid && !_suppressAndroidVpnRecoveryPrompt) {
             await _offerAndroidVpnRecovery();
           } else {
@@ -2037,7 +2111,8 @@ class _HomePageState extends State<HomePage>
     if (connected || backend.state == VpnState.connecting) {
       glow.stop();
       if (!connected) glow.stop();
-      uptimeTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+      final interval = Duration(seconds: _visualsVisible ? 1 : 5);
+      uptimeTicker = Timer.periodic(interval, (tick) {
         if (!mounted) return;
         _syncDiscordPresence();
         if (backend is AndroidVpnBackend) {
@@ -2072,12 +2147,16 @@ class _HomePageState extends State<HomePage>
           unawaited(_disconnectActive());
           uptimeTicker?.cancel();
         }
-        if (_visualsVisible && coreSettings.showRamUsage) {
+        if (_visualsVisible &&
+            coreSettings.showRamUsage &&
+            tick.tick % 3 == 0) {
           unawaited(_refreshCoreMemoryUsage());
         }
         final storage = prefs;
-        if (storage != null) unawaited(trafficStats.sample(storage));
-        if (backend is AndroidVpnBackend) {
+        if (storage != null && (!Platform.isMacOS || tick.tick % 3 == 0)) {
+          unawaited(trafficStats.sample(storage));
+        }
+        if (_visualsVisible && backend is AndroidVpnBackend) {
           unawaited(_collectAndroidCoreLogs());
         }
         _syncMacTrayConnectionState();
@@ -2660,53 +2739,8 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _waitForTunInterface() async {
-    if (Platform.isWindows) {
-      // Wintun adapter creation is asynchronous. Wait for Windows to expose
-      // the adapter before declaring the tunnel ready or probing HTTPS.
-      const script = r'''
-$ErrorActionPreference = 'Stop'
-$deadline = [Diagnostics.Stopwatch]::StartNew()
-while ($deadline.Elapsed.TotalSeconds -lt 20) {
-  $adapter = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
-    Where-Object { $_.Name -eq 'ghostbox0' -and $_.OperationalStatus -eq 'Up' } |
-    Select-Object -First 1
-  if ($adapter) {
-    Write-Output "$($adapter.Name)|$($adapter.Description)"
-    exit 0
-  }
-  Start-Sleep -Milliseconds 250
-}
-exit 1
-''';
-      final checker = await Process.start('powershell.exe', [
-        '-NoLogo',
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        script,
-      ]);
-      final output = checker.stdout.transform(systemEncoding.decoder).join();
-      final errors = checker.stderr.transform(systemEncoding.decoder).join();
-      int exitCode;
-      try {
-        exitCode = await checker.exitCode.timeout(const Duration(seconds: 30));
-      } on TimeoutException {
-        checker.kill();
-        throw const FormatException(
-            'Windows не ответила на проверку интерфейса ghostbox0 за 30 секунд.');
-      }
-      final stdout = await output;
-      final stderr = await errors;
-      if (exitCode != 0) {
-        throw FormatException(
-          'sing-box не поднял адаптер Wintun ghostbox0. Проверьте права администратора, наличие vendor/bin/wintun.dll и состояние адаптера в Windows. ${stderr.trim()}',
-        );
-      }
-      _recordAppLog('Адаптер TUN активен: ${stdout.trim()}');
-      return;
-    }
+    // The desktop core backend already waits for Wintun before returning.
+    if (Platform.isWindows) return;
     if (Platform.isMacOS) {
       for (var attempt = 0; attempt < 80; attempt++) {
         final ghostBoxInterface =
@@ -2783,17 +2817,25 @@ exit 1
   }
 
   Future<int> _chooseLocalPort() async {
+    final automatic = coreSettings.autoLocalPort;
+    final address = InternetAddress.loopbackIPv4;
+    final preferred =
+        automatic ? _lastAutomaticLocalPort ?? 0 : coreSettings.localPort;
+    ServerSocket reservation;
     try {
-      final reservation = await ServerSocket.bind(InternetAddress.loopbackIPv4,
-          coreSettings.autoLocalPort ? 0 : coreSettings.localPort);
-      final port = reservation.port;
-      await reservation.close();
-      return port;
+      reservation = await ServerSocket.bind(address, preferred);
     } on SocketException catch (error) {
-      if (coreSettings.autoLocalPort) rethrow;
-      throw FormatException(
-          'Локальный порт ${coreSettings.localPort} уже занят. Включите автовыбор или задайте другой порт. ($error)');
+      if (!automatic) {
+        throw FormatException(
+            'Локальный порт $preferred уже занят. Включите автовыбор или задайте другой порт. ($error)');
+      }
+      if (preferred == 0) rethrow;
+      reservation = await ServerSocket.bind(address, 0);
     }
+    final port = reservation.port;
+    await reservation.close();
+    if (automatic) _lastAutomaticLocalPort = port;
+    return port;
   }
 
   Future<ServerProfile> _resolveXrayTunnelProfile(ServerProfile profile) async {
@@ -2889,51 +2931,16 @@ exit 1
 
   Future<void> _verifyTunRoute(String probeIp) async {
     if (Platform.isWindows) {
-      final probe = InternetAddress.tryParse(probeIp);
-      if (probe == null)
-        throw const FormatException('Некорректный IP проверки маршрута');
-      const script = r'''
-$ErrorActionPreference = 'Stop'
-$timer = [Diagnostics.Stopwatch]::StartNew()
-$lastRoute = 'Windows не вернула выбранный маршрут'
-do {
-  $selected = @(Find-NetRoute -RemoteIPAddress '__PROBE_IP__' -ErrorAction SilentlyContinue |
-    Where-Object { $_.DestinationPrefix })
-  foreach ($route in $selected) {
-    $interfaces = @(Get-NetIPInterface -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue)
-    foreach ($interface in $interfaces) {
-      $lastRoute = "$($route.DestinationPrefix)|$($interface.InterfaceAlias)|$($route.InterfaceIndex)|$($interface.ConnectionState)"
-      if ($interface.InterfaceAlias -eq 'ghostbox0' -and $interface.ConnectionState -eq 'Connected') {
-        Write-Output "READY|$lastRoute"
-        exit 0
+      final timer = Stopwatch()..start();
+      while (timer.elapsed < const Duration(seconds: 10)) {
+        if (await WindowsCoreLifecycle.tunnelRoute(probeIp)) {
+          _recordAppLog('Маршрут Windows к $probeIp проходит через ghostbox0');
+          return;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
       }
-    }
-  }
-  Start-Sleep -Milliseconds 250
-} while ($timer.Elapsed.TotalSeconds -lt 10)
-Write-Output "ACTUAL|$lastRoute"
-exit 1
-''';
-      final result = await Process.run('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        script.replaceAll('__PROBE_IP__', probe.address),
-      ]).timeout(const Duration(seconds: 20));
-      final routes = result.stdout.toString().trim();
-      if (result.exitCode != 0 || !routes.startsWith('READY|')) {
-        final detail = [routes, result.stderr.toString().trim()]
-            .where((part) => part.isNotEmpty)
-            .join(' · ');
-        throw FormatException(
-          'Windows не выбрала ghostbox0 для маршрута к $probeIp. $detail',
-        );
-      }
-      _recordAppLog(
-          'Маршрут Windows через TUN: ${routes.replaceAll('\n', ', ')}');
-      return;
+      throw FormatException(
+          'Windows не выбрала ghostbox0 для маршрута к $probeIp.');
     }
     if (Platform.isMacOS) {
       final result = await Process.run('/sbin/route', ['-n', 'get', probeIp])
@@ -2978,27 +2985,43 @@ exit 1
       Uri.https('cp.cloudflare.com', '/generate_204'),
       Uri.https('www.google.com', '/generate_204'),
     ];
-    for (final probe in probes) {
+    final completed = Completer<void>();
+    final clients = <HttpClient>[];
+    final unique = probes.toSet();
+    Future<void> check(Uri probe) async {
       final client = HttpClient()
         ..connectionTimeout = timeout
         ..idleTimeout = timeout;
+      clients.add(client);
       try {
         final request = await client.getUrl(probe).timeout(timeout);
-        request.followRedirects = true;
+        request.followRedirects = false;
         request.headers.set(HttpHeaders.connectionHeader, 'close');
-        final response = await request.close().timeout(timeout);
-        await response.drain<void>().timeout(timeout);
-        // A completed TLS handshake proves the route works even when a
-        // provider-specific test URL intentionally returns 4xx/5xx.
-        return;
+        // HTTPS response headers prove DNS, transport and TLS succeeded.
+        await request.close().timeout(timeout);
+        if (!completed.isCompleted) completed.complete();
       } on Object catch (error) {
+        if (completed.isCompleted) return;
         failures.add('${probe.host}: $error');
+        if (failures.length == unique.length) {
+          completed.completeError(SocketException(
+              'HTTPS/TLS через системный TUN не прошёл: ${failures.join(' | ')}'));
+        }
       } finally {
         client.close(force: true);
       }
     }
-    throw SocketException(
-        'HTTPS/TLS через системный TUN не прошёл: ${failures.join(' | ')}');
+
+    for (final probe in unique) {
+      unawaited(check(probe));
+    }
+    try {
+      await completed.future;
+    } finally {
+      for (final client in clients) {
+        client.close(force: true);
+      }
+    }
   }
 
   String _connectionError(Object error) {
@@ -3023,6 +3046,8 @@ exit 1
   }
 
   Future<void> _disconnectActive({bool requireCoreStop = false}) async {
+    final timer = Stopwatch()..start();
+    uptimeTicker?.cancel();
     final failures = <String>[];
     final coreStopFailures = <String>[];
 
@@ -3040,11 +3065,12 @@ exit 1
     }
 
     final storage = prefs;
-    if (storage != null &&
-        (coreSettings.connectionMode == 'tun' ||
-            coreSettings.connectionMode == 'mixed')) {
-      await cleanup('статистика трафика', () => trafficStats.sample(storage));
-    }
+    final finalSample = storage != null &&
+            (coreSettings.connectionMode == 'tun' ||
+                coreSettings.connectionMode == 'mixed')
+        ? cleanup('статистика трафика',
+            () => trafficStats.sample(storage, flush: true))
+        : Future<void>.value();
     final bridge = tunnelBridgeBackend;
     tunnelBridgeBackend = null;
     xrayTunnelBridgeActive = false;
@@ -3056,6 +3082,9 @@ exit 1
     _activeMacUtunInterface = null;
     _macUtunInterfacesBeforeConnect.clear();
     activeLocalPort = null;
+    await finalSample;
+    _recordAppLog(
+        'perf stage=disconnect total_us=${timer.elapsedMicroseconds}');
     if (failures.isNotEmpty) {
       _recordAppLog(
           'Очистка подключения завершена с ошибками: ${failures.join(' | ')}');
@@ -3241,6 +3270,11 @@ exit 1
         backend.state != VpnState.connected ||
         target == null ||
         activeProfileId == target.id) return;
+    final previous = profiles.where((p) => p.id == activeProfileId).firstOrNull;
+    final previousEndpoint = coreSettings.killSwitchProfileId == previous?.id
+        ? InternetAddress.tryParse(coreSettings.killSwitchEndpoint)?.address
+        : null;
+    final timer = Stopwatch()..start();
     switchingServer = true;
     pendingReconnect = false;
     connectionIssue = null;
@@ -3248,33 +3282,57 @@ exit 1
     if (mounted) setState(() {});
     _syncMacTrayConnectionState();
     try {
-      if ((Platform.isLinux || Platform.isWindows) &&
-          coreSettings.killSwitchEnabled) {
-        final endpoint = await _armKillSwitchForProfile(target,
-            knownEndpoint: coreSettings.killSwitchProfileId == target.id
-                ? coreSettings.killSwitchEndpoint
-                : null);
-        await _saveCore(
-            coreSettings.copyWith(
-                killSwitchEndpoint: endpoint, killSwitchProfileId: target.id),
-            requiresReconnect: false);
-        killSwitchActive = true;
+      ServerProfile next = target;
+      String? endpoint;
+      while (true) {
+        next = selected ?? next;
+        endpoint = null;
+        if ((Platform.isLinux || Platform.isWindows) &&
+            coreSettings.killSwitchEnabled) {
+          endpoint = coreSettings.killSwitchProfileId == next.id
+              ? InternetAddress.tryParse(coreSettings.killSwitchEndpoint)
+                  ?.address
+              : null;
+          endpoint ??= await _resolveKillSwitchEndpoint(next.address);
+        }
+        if (selected?.id == next.id || selected == null) break;
       }
+      if (next.id == activeProfileId) return;
       await _disconnectActive(requireCoreStop: true);
       activeProfileId = null;
-      // The VPN remains active from the user's perspective and reconnects
-      // automatically. TUN has a brief traffic pause while its single
-      // interface is handed from the old core to the new one.
       if (mounted) setState(() {});
-      await _toggle(allowDuringSwitch: true);
+      await _toggle(
+        allowDuringSwitch: true,
+        profile: next,
+        resolvedEndpoint: endpoint,
+      );
+      if (activeProfileId == null && previous != null) {
+        final switchError = connectionIssue;
+        _recordAppLog('Восстанавливаю предыдущий сервер ${previous.name}');
+        if (selectedId == next.id) {
+          selectedId = previous.id;
+          await prefs?.setString('selectedProfile', previous.id);
+        }
+        await _toggle(
+          allowDuringSwitch: true,
+          profile: previous,
+          resolvedEndpoint: previousEndpoint,
+        );
+        if (switchError != null && mounted) _message(switchError);
+      }
     } on Object catch (error) {
       _recordAppLog('Не удалось переключить сервер: $error');
       _message('Не удалось переключить сервер: $error');
     } finally {
+      _recordAppLog('perf stage=switch total_us=${timer.elapsedMicroseconds}');
       switchingServer = false;
-      pendingReconnect = false;
+      pendingReconnect =
+          activeProfileId != null && selectedId != activeProfileId;
       _syncMacTrayConnectionState();
       if (mounted) setState(() {});
+    }
+    if (mounted && pendingReconnect && connectionIssue == null) {
+      await _switchActiveServer();
     }
   }
 
@@ -5179,15 +5237,25 @@ exit 1
   Future<void> _selectCore(String value) async {
     final next = value == 'Xray' ? 'xray' : 'sing-box';
     if (coreSettings.core == next) return;
-    if (backend.state == VpnState.connecting) {
+    if (backend.state == VpnState.connecting ||
+        _connectionPreparationInProgress ||
+        _disconnecting ||
+        switchingServer) {
       _message('Подождите завершения подключения');
       return;
     }
+    final previousBackend = backend;
+    final previousSettings = coreSettings;
     final reconnect = backend.state == VpnState.connected;
-    if (reconnect) await _disconnectActive();
-    await _saveCore(coreSettings.copyWith(core: next));
-    if (!mounted) return;
-    setState(() {
+    final previousProfile =
+        profiles.where((profile) => profile.id == activeProfileId).firstOrNull;
+    final timer = Stopwatch()..start();
+    switchingServer = true;
+    if (mounted) setState(() {});
+    try {
+      if (reconnect) await _disconnectActive(requireCoreStop: true);
+      await _saveCore(coreSettings.copyWith(core: next));
+      if (!mounted) return;
       backend = Platform.isAndroid
           ? AndroidVpnBackend()
           : Platform.isIOS
@@ -5196,18 +5264,32 @@ exit 1
                   ? XrayBackend()
                   : SingBoxBackend();
       _configureCoreLifecycle(backend);
-      if (backend is IosVpnBackend) {
-        (backend as IosVpnBackend).settings = coreSettings.copyWith(
-          core: coreSettings.core,
-          connectionMode: 'tun',
-        );
-      }
       activeProfileId = null;
       pendingReconnect = false;
       pingMs = null;
-    });
-    process?.settings = coreSettings;
-    if (reconnect && selected != null) await _toggle();
+      process?.settings = coreSettings;
+      if (reconnect && selected != null) {
+        await _toggle(allowDuringSwitch: true);
+        if (activeProfileId == null && previousProfile != null) {
+          final failure = connectionIssue;
+          backend = previousBackend;
+          await _saveCore(previousSettings, requiresReconnect: false);
+          await _toggle(allowDuringSwitch: true, profile: previousProfile);
+          if (failure != null && mounted) _message(failure);
+        }
+      }
+    } on Object catch (error) {
+      _recordAppLog('Не удалось переключить ядро: $error');
+      if (mounted) _message(_connectionError(error));
+    } finally {
+      _recordAppLog(
+          'perf stage=core_switch total_us=${timer.elapsedMicroseconds}');
+      switchingServer = false;
+      pendingReconnect =
+          activeProfileId != null && selectedId != activeProfileId;
+      if (mounted) setState(() {});
+      _syncMacTrayConnectionState();
+    }
   }
 
   @override
@@ -5409,171 +5491,182 @@ exit 1
         ],
       );
 
+  (int, int) _backgroundDecodeSize(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final ratio = View.of(context).devicePixelRatio;
+    // Quantize resize changes so a window drag cannot fill the image cache.
+    int dimension(double value) => ((value * ratio / 256).ceil() * 256)
+        .clamp(256, optimizedMode ? 1024 : 1920);
+    return (dimension(size.width), dimension(size.height));
+  }
+
   Widget _buildMainPage(BuildContext context) => _mainPageContents(context);
 
-  Widget _mainPageContents(BuildContext context) => AnnotatedRegion<
-          SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: Theme.of(context).brightness == Brightness.dark
-            ? Brightness.light
-            : Brightness.dark,
-        statusBarBrightness: Theme.of(context).brightness,
-      ),
-      child: Scaffold(
-          backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-          body: Theme(
-              data: Theme.of(context).copyWith(
-                splashColor: _accent.withValues(alpha: .09),
-                highlightColor: Colors.transparent,
-                hoverColor: Colors.transparent,
-              ),
-              child: Container(
-                  decoration: BoxDecoration(
-                      color: _iosLike
-                          ? Theme.of(context).scaffoldBackgroundColor
-                          : null,
-                      gradient: _iosLike
-                          ? null
-                          : LinearGradient(
-                              begin: Alignment.topCenter,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                                  _surface,
-                                  Theme.of(context).scaffoldBackgroundColor,
-                                  Theme.of(context).scaffoldBackgroundColor
-                                ])),
-                  child: SafeArea(
-                    top: false,
-                    child: Stack(children: [
-                      if (!_iosLike &&
-                          ThemeController.instance.backgroundImage != null)
-                        Positioned.fill(
+  Widget _mainPageContents(BuildContext context) {
+    final (imageWidth, imageHeight) = _backgroundDecodeSize(context);
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness:
+              Theme.of(context).brightness == Brightness.dark
+                  ? Brightness.light
+                  : Brightness.dark,
+          statusBarBrightness: Theme.of(context).brightness,
+        ),
+        child: Scaffold(
+            backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+            body: Theme(
+                data: Theme.of(context).copyWith(
+                  splashColor: _accent.withValues(alpha: .09),
+                  highlightColor: Colors.transparent,
+                  hoverColor: Colors.transparent,
+                ),
+                child: Container(
+                    decoration: BoxDecoration(
+                        color: _iosLike || optimizedMode
+                            ? Theme.of(context).scaffoldBackgroundColor
+                            : null,
+                        gradient: _iosLike || optimizedMode
+                            ? null
+                            : LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                    _surface,
+                                    Theme.of(context).scaffoldBackgroundColor,
+                                    Theme.of(context).scaffoldBackgroundColor
+                                  ])),
+                    child: SafeArea(
+                      top: false,
+                      child: Stack(children: [
+                        if (!_iosLike &&
+                            ThemeController.instance.backgroundImage != null)
+                          Positioned.fill(
                             child: IgnorePointer(
-                                child: Opacity(
-                                    opacity: .32,
-                                    child: Image(
-                                        image: ResizeImage(
-                                          MemoryImage(ThemeController
-                                              .instance.backgroundImage!),
-                                          width: 1920,
-                                          height: 1920,
-                                          policy: ResizeImagePolicy.fit,
-                                        ),
-                                        fit: BoxFit.cover,
-                                        gaplessPlayback: true)))),
-                      if (!_iosLike)
-                        Positioned.fill(
-                            child: IgnorePointer(
-                                child: RepaintBoundary(
-                                    child: CustomPaint(
-                                        painter: _AmbientBackgroundPainter(
-                                            animation: ambientMotion,
-                                            color: _accent,
-                                            enabled: animatedBackground))))),
-                      if (!_iosLike)
-                        Positioned.fill(
-                            child: IgnorePointer(
-                                child: GhostBoxBackgroundEffect(
-                                    animated:
-                                        animatedBackground && !optimizedMode))),
-                      Padding(
-                          padding: EdgeInsets.fromLTRB(
-                              _iosLike ? 16 : 5,
-                              Platform.isAndroid || Platform.isIOS
-                                  ? MediaQuery.paddingOf(context).top + 4
-                                  : 16,
-                              _iosLike ? 16 : 5,
-                              Platform.isIOS ? 0 : 12),
-                          child: LayoutBuilder(builder: (context, bounds) {
-                            final wideLayout = bounds.maxWidth >= 800;
-                            final page = ClipRRect(
-                                borderRadius: BorderRadius.circular(24),
-                                child: AnimatedSwitcher(
-                                    duration: _motion(
-                                        const Duration(milliseconds: 360)),
-                                    reverseDuration: _motion(
-                                        const Duration(milliseconds: 240)),
-                                    switchInCurve: Curves.easeOutCubic,
-                                    switchOutCurve: Curves.easeInCubic,
-                                    layoutBuilder: _pageSwitcherLayout,
-                                    transitionBuilder: _tabPageTransition,
-                                    child: KeyedSubtree(
-                                        key: ValueKey(_tabIndex),
-                                        child: settings
-                                            ? _scrollFrame(
-                                                _settings(), settingsScroll)
-                                            : routingTab
-                                                ? _scrollFrame(_routingPage(),
-                                                    routingScroll)
-                                                : _scrollFrame(
-                                                    _home(), homeScroll))));
-                            final responsiveLayout = wideLayout
-                                ? Row(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: [
-                                      // SafeArea already clears landscape cutouts;
-                                      // keep the floating rail away from that edge.
-                                      const SizedBox(width: 16),
-                                      SizedBox(
-                                        width: 120,
-                                        child: Padding(
-                                          padding: const EdgeInsets.fromLTRB(
-                                              0, 4, 0, 12),
-                                          child: _sideNav(),
-                                        ),
+                              child: Image(
+                                image: ResizeImage(
+                                  MemoryImage(ThemeController
+                                      .instance.backgroundImage!),
+                                  width: imageWidth,
+                                  height: imageHeight,
+                                  policy: ResizeImagePolicy.fit,
+                                ),
+                                opacity: const AlwaysStoppedAnimation(.32),
+                                fit: BoxFit.cover,
+                                filterQuality: FilterQuality.low,
+                                gaplessPlayback: true,
+                              ),
+                            ),
+                          ),
+                        if (!_iosLike && !optimizedMode)
+                          Positioned.fill(
+                              child: IgnorePointer(
+                                  child: RepaintBoundary(
+                                      child: CustomPaint(
+                                          painter: _AmbientBackgroundPainter(
+                                              animation: ambientMotion,
+                                              color: _accent,
+                                              enabled: animatedBackground))))),
+                        if (!_iosLike && !optimizedMode)
+                          Positioned.fill(
+                              child: IgnorePointer(
+                                  child: GhostBoxBackgroundEffect(
+                                      animated: animatedBackground &&
+                                          !optimizedMode &&
+                                          _focused))),
+                        Padding(
+                            padding: EdgeInsets.fromLTRB(
+                                _iosLike ? 16 : 5,
+                                Platform.isAndroid || Platform.isIOS
+                                    ? MediaQuery.paddingOf(context).top + 4
+                                    : 16,
+                                _iosLike ? 16 : 5,
+                                Platform.isIOS ? 0 : 12),
+                            child: LayoutBuilder(builder: (context, bounds) {
+                              final wideLayout = bounds.maxWidth >= 800;
+                              final pageContent = KeyedSubtree(
+                                key: ValueKey((_tabIndex, optimizedMode)),
+                                child: settings
+                                    ? _scrollFrame(_settings(), settingsScroll)
+                                    : routingTab
+                                        ? _scrollFrame(
+                                            _routingPage(), routingScroll)
+                                        : _scrollFrame(_home(), homeScroll),
+                              );
+                              final page = optimizedMode
+                                  ? pageContent
+                                  : ClipRRect(
+                                      borderRadius: BorderRadius.circular(24),
+                                      child: AnimatedSwitcher(
+                                        duration: _motion(
+                                            const Duration(milliseconds: 360)),
+                                        reverseDuration: _motion(
+                                            const Duration(milliseconds: 240)),
+                                        switchInCurve: Curves.easeOutCubic,
+                                        switchOutCurve: Curves.easeInCubic,
+                                        layoutBuilder: _pageSwitcherLayout,
+                                        transitionBuilder: _tabPageTransition,
+                                        child: pageContent,
                                       ),
-                                      const SizedBox(width: 16),
-                                      Expanded(
-                                        child: Stack(
-                                          children: [
-                                            Positioned.fill(
+                                    );
+                              final responsiveLayout = wideLayout
+                                  ? Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        // SafeArea already clears landscape cutouts;
+                                        // keep the floating rail away from that edge.
+                                        const SizedBox(width: 16),
+                                        SizedBox(
+                                          width: 120,
+                                          child: Padding(
+                                            padding: const EdgeInsets.fromLTRB(
+                                                0, 4, 0, 12),
+                                            child: _sideNav(),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 16),
+                                        Expanded(
+                                          child: Stack(
+                                            children: [
+                                              Positioned.fill(
+                                                  child: RepaintBoundary(
+                                                      child: page)),
+                                              Positioned(
+                                                top: 0,
+                                                left: 0,
+                                                right: 0,
                                                 child: RepaintBoundary(
-                                                    child: page)),
-                                            Positioned(
-                                              top: 0,
-                                              left: 0,
-                                              right: 0,
-                                              child: RepaintBoundary(
-                                                  child: _header(
-                                                      wideLayout: true)),
-                                            ),
-                                          ],
+                                                    child: _header(
+                                                        wideLayout: true)),
+                                              ),
+                                            ],
+                                          ),
                                         ),
+                                      ],
+                                    )
+                                  : Stack(children: [
+                                      Positioned.fill(
+                                          child: RepaintBoundary(child: page)),
+                                      Positioned(
+                                        top: 0,
+                                        left: 0,
+                                        right: 0,
+                                        child: RepaintBoundary(
+                                            child: _header(wideLayout: false)),
                                       ),
-                                    ],
-                                  )
-                                : Stack(children: [
-                                    Positioned.fill(
-                                        child: RepaintBoundary(child: page)),
-                                    Positioned(
-                                      top: 0,
-                                      left: 0,
-                                      right: 0,
-                                      child: RepaintBoundary(
-                                          child: _header(wideLayout: false)),
-                                    ),
-                                    Positioned(
-                                      left: 10,
-                                      right: 10,
-                                      bottom: 0,
-                                      child: RepaintBoundary(child: _nav()),
-                                    ),
-                                  ]);
-                            return AnimatedSize(
-                              duration: const Duration(milliseconds: 320),
-                              curve: Curves.easeInOutCubicEmphasized,
-                              alignment: Alignment.topCenter,
-                              // Keep only one responsive tree mounted. An
-                              // AnimatedSwitcher here temporarily mounted both
-                              // layouts, duplicating their GlobalKeys and
-                              // attaching the same ScrollController twice.
-                              child: responsiveLayout,
-                            );
-                          }))
-                    ]),
-                  )))));
+                                      Positioned(
+                                        left: 10,
+                                        right: 10,
+                                        bottom: 0,
+                                        child: RepaintBoundary(child: _nav()),
+                                      ),
+                                    ]);
+                              return responsiveLayout;
+                            }))
+                      ]),
+                    )))));
+  }
 
   Widget _scrollFrame(Widget child, ScrollController controller) =>
       ScrollConfiguration(
@@ -6199,22 +6292,27 @@ exit 1
                         width: double.infinity,
                         padding: EdgeInsets.fromLTRB(18, 12, 18, 16),
                         decoration: BoxDecoration(
-                            gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [
-                                  _accent.withValues(alpha: .10),
-                                  _surface.withValues(alpha: .1)
-                                ]),
+                            color: optimizedMode ? _surface : null,
+                            gradient: optimizedMode
+                                ? null
+                                : LinearGradient(
+                                    begin: Alignment.topCenter,
+                                    end: Alignment.bottomCenter,
+                                    colors: [
+                                        _accent.withValues(alpha: .10),
+                                        _surface.withValues(alpha: .1)
+                                      ]),
                             borderRadius: BorderRadius.circular(30),
                             border: Border.all(
                                 color: Colors.white.withOpacity(.12)),
-                            boxShadow: [
-                              BoxShadow(
-                                  color: Colors.black.withOpacity(.12),
-                                  blurRadius: 28,
-                                  offset: Offset(0, 12))
-                            ]),
+                            boxShadow: optimizedMode
+                                ? null
+                                : [
+                                    BoxShadow(
+                                        color: Colors.black.withOpacity(.12),
+                                        blurRadius: 28,
+                                        offset: Offset(0, 12))
+                                  ]),
                         child: Column(children: [
                           _power(),
                           SizedBox(height: 12),
@@ -6613,6 +6711,8 @@ exit 1
         text:
             (preset?.domains ?? initialDomains ?? const <String>[]).join('\n'));
     String? error;
+    List<String>? parsedDomains;
+    var parsing = false;
     final readOnly = preset?.builtIn ?? false;
     final result = await showDialog<String>(
         context: context,
@@ -6660,23 +6760,38 @@ exit 1
                           child: Text(_text('Создать копию', 'Create copy'))),
                     if (!readOnly)
                       FilledButton(
-                          onPressed: () {
-                            try {
-                              if (name.text.trim().isEmpty)
-                                throw const FormatException('Укажите название');
-                              if (RouteRuleList.parse(domains.text).isEmpty)
-                                throw const FormatException(
-                                    'Добавьте хотя бы одно правило');
-                              Navigator.pop(dialogContext, 'save');
-                            } on FormatException catch (e) {
-                              update(() => error = e.message);
-                            }
-                          },
+                          onPressed: parsing
+                              ? null
+                              : () async {
+                                  update(() => parsing = true);
+                                  try {
+                                    if (name.text.trim().isEmpty) {
+                                      throw const FormatException(
+                                          'Укажите название');
+                                    }
+                                    final rules =
+                                        await _parseRouteList(domains.text);
+                                    if (!dialogContext.mounted) return;
+                                    if (rules.isEmpty) {
+                                      throw const FormatException(
+                                          'Добавьте хотя бы одно правило');
+                                    }
+                                    parsedDomains = rules;
+                                    Navigator.pop(dialogContext, 'save');
+                                  } on FormatException catch (e) {
+                                    if (dialogContext.mounted) {
+                                      update(() => error = e.message);
+                                    }
+                                  } finally {
+                                    if (dialogContext.mounted) {
+                                      update(() => parsing = false);
+                                    }
+                                  }
+                                },
                           child: Text(_text('Сохранить', 'Save'))),
                   ],
                 )));
     final title = name.text.trim();
-    final raw = domains.text;
     // Keep controllers alive until the dialog exit transition finishes.
     Future<void>.delayed(const Duration(milliseconds: 400), () {
       name.dispose();
@@ -6696,8 +6811,7 @@ exit 1
     final presets = [...coreSettings.routingPresets]
       ..removeWhere((e) => e.id == id);
     if (result == 'save')
-      presets.add(RoutingPreset(
-          id: id, name: title, domains: RouteRuleList.parse(raw)));
+      presets.add(RoutingPreset(id: id, name: title, domains: parsedDomains!));
     final value = coreSettings.copyWith(
         routingPresets: presets,
         proxyPresetIds: coreSettings.proxyPresetIds
@@ -6867,7 +6981,7 @@ exit 1
     }
   }
 
-  void _addRouteDomain() {
+  Future<void> _addRouteDomain() async {
     final value =
         CoreSettings.normalizeRoutePattern(routeDomainController.text.trim());
     if (!CoreSettings.isValidRoutePattern(value)) {
@@ -6875,30 +6989,32 @@ exit 1
           'Enter a domain, *.pattern, or IP network'));
       return;
     }
-    final parsed = _readRouteDomains(routeListController.text);
+    final source = routeListController.text;
+    final parsed = await _readRouteDomains(source);
+    if (!mounted || routeListController.text != source) return;
     if (parsed == null) {
       _message(_text('Исправь JSON-список или удали его перед добавлением',
           'Fix the JSON list or clear it before adding a rule'));
       return;
     }
     final values = parsed;
-    values.add(value);
-    routeListController.text =
-        values.map(CoreSettings.normalizeRoutePattern).toSet().join('\n');
+    if (!values.contains(value)) values.add(value);
+    routeListController.text = values.join('\n');
     routeDomainController.clear();
   }
 
-  void _removeRouteDomain(String value) {
-    final values = _readRouteDomains(routeListController.text) ?? <String>[];
-    values.removeWhere((entry) =>
-        CoreSettings.normalizeRoutePattern(entry) ==
-        CoreSettings.normalizeRoutePattern(value));
+  Future<void> _removeRouteDomain(String value) async {
+    final source = routeListController.text;
+    final values = await _readRouteDomains(source);
+    if (!mounted || values == null || routeListController.text != source)
+      return;
+    values.remove(value);
     routeListController.text = values.join('\n');
   }
 
-  List<String>? _readRouteDomains(String raw) {
+  Future<List<String>?> _readRouteDomains(String raw) async {
     try {
-      return RouteRuleList.parse(raw);
+      return await _parseRouteList(raw);
     } on FormatException {
       return null;
     }
@@ -6909,17 +7025,19 @@ exit 1
       _message('Подождите завершения подключения');
       return;
     }
+    final source = routeListController.text;
     late final List<String> values;
     try {
-      values = RouteRuleList.parse(routeListController.text);
+      values = await _parseRouteList(source);
     } on FormatException catch (error) {
       _message(error.message);
       return;
     }
-    final normalized = values.toSet().toList();
+    if (!mounted || routeListController.text != source || !routeListOpen)
+      return;
     final next = routeListMode == 'rules'
-        ? coreSettings.copyWith(proxyDomains: normalized)
-        : coreSettings.copyWith(directDomains: normalized);
+        ? coreSettings.copyWith(proxyDomains: values)
+        : coreSettings.copyWith(directDomains: values);
     await _applyRoutingSettings(next);
     if (mounted) setState(() => routeListOpen = false);
   }
@@ -6941,8 +7059,10 @@ exit 1
                   'Домен, маска или IP-сеть на строку. example.com включает поддомены, *.example.com — только поддомены, full:example.com — только точный домен. Поддерживается JSON Amnezia.'),
               style: TextStyle(color: _muted, fontSize: 12)),
           TextButton.icon(
-              onPressed: () {
-                final values = _readRouteDomains(routeListController.text);
+              onPressed: () async {
+                final values =
+                    await _readRouteDomains(routeListController.text);
+                if (!mounted || !routeListOpen) return;
                 if (values == null || values.isEmpty) {
                   _message(
                       _text('Добавьте корректные правила', 'Add valid rules'));
@@ -6995,13 +7115,19 @@ exit 1
           ValueListenableBuilder<TextEditingValue>(
               valueListenable: routeListController,
               builder: (context, value, _) {
-                final domains =
-                    _readRouteDomains(value.text) ?? const <String>[];
+                if (value.text.length > 4096) return const SizedBox.shrink();
+                List<String> domains;
+                try {
+                  domains = RouteRuleList.parse(value.text);
+                } on FormatException {
+                  return const SizedBox.shrink();
+                }
                 if (domains.isEmpty) return const SizedBox.shrink();
                 return Wrap(
                     spacing: 7,
                     runSpacing: 2,
                     children: domains
+                        .take(40)
                         .map((domain) => InputChip(
                               label: Text(domain),
                               onDeleted: () => _removeRouteDomain(domain),
@@ -7039,10 +7165,12 @@ exit 1
           ),
           const SizedBox(height: 10),
           TextButton.icon(
-              onPressed: () => Clipboard.setData(ClipboardData(
-                  text: const JsonEncoder.withIndent('  ').convert(
-                      _readRouteDomains(routeListController.text) ??
-                          const []))),
+              onPressed: () async {
+                final rules = await _readRouteDomains(routeListController.text);
+                if (!mounted || rules == null) return;
+                final json = await compute(_encodeRouteRules, rules);
+                if (mounted) await Clipboard.setData(ClipboardData(text: json));
+              },
               icon: const Icon(Icons.copy_rounded, size: 17),
               label: Text(_localized('Скопировать как JSON'))),
           const SizedBox(height: 10),
@@ -7184,19 +7312,22 @@ exit 1
           connected: backend.state == VpnState.connected,
           busy: backend.state == VpnState.connecting ||
               _connectionPreparationInProgress ||
+              _disconnecting ||
               switchingServer,
           error: backend.state == VpnState.error,
           blurEnabled: !optimizedMode,
-          title: switchingServer
-              ? _text('Переключение', 'Switching')
-              : backend.state == VpnState.connected
-                  ? _text('Отключиться', 'Disconnect')
-                  : backend.state == VpnState.connecting ||
-                          _connectionPreparationInProgress
-                      ? _text('Подключение', 'Connecting')
-                      : backend.state == VpnState.error
-                          ? _text('Повторить подключение', 'Try again')
-                          : _text('Подключиться', 'Connect'),
+          title: _disconnecting
+              ? _text('Отключение', 'Disconnecting')
+              : switchingServer
+                  ? _text('Переключение', 'Switching')
+                  : backend.state == VpnState.connected
+                      ? _text('Отключиться', 'Disconnect')
+                      : backend.state == VpnState.connecting ||
+                              _connectionPreparationInProgress
+                          ? _text('Подключение', 'Connecting')
+                          : backend.state == VpnState.error
+                              ? _text('Повторить подключение', 'Try again')
+                              : _text('Подключиться', 'Connect'),
           subtitle: backend.state == VpnState.connected
               ? '$_serverCaption · ${_uptimeLabel()}'
               : _serverCaption,
@@ -7784,6 +7915,7 @@ exit 1
                 key: const ValueKey('local-profile-order'),
                 profiles: local,
                 preferredMoveId: _lastReorderedProfileId,
+                paginate: optimizedMode,
                 itemBuilder: (profile, index) => _profileTile(profile),
               ),
             ],
@@ -7903,6 +8035,7 @@ exit 1
                               key: ValueKey('subscription-profile-order:$url'),
                               profiles: entries,
                               preferredMoveId: _lastReorderedProfileId,
+                              paginate: optimizedMode,
                               itemBuilder: (profile, index) => _profileTile(
                                 profile,
                                 grouped: true,
@@ -7926,38 +8059,43 @@ exit 1
   }
 
   Widget _fadingProfileGroup({required bool visible, required Widget child}) =>
-      AnimatedSwitcher(
-        duration: const Duration(milliseconds: 540),
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
-        layoutBuilder: (current, previous) => Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ...previous,
-            if (current != null) current,
-          ],
-        ),
-        transitionBuilder: (child, animation) {
-          final opacity = CurvedAnimation(
-              parent: animation,
-              curve: const Interval(.34, 1, curve: Curves.easeInOut));
-          final height = CurvedAnimation(
-              parent: animation,
-              curve: const Interval(0, .32, curve: Curves.easeInOutCubic));
-          return ClipRect(
-            child: SizeTransition(
-              sizeFactor: height,
-              axisAlignment: -1,
-              child: FadeTransition(opacity: opacity, child: child),
-            ),
-          );
-        },
-        child: visible
-            ? KeyedSubtree(
-                key: const ValueKey('profile-group-visible'), child: child)
-            : const SizedBox.shrink(key: ValueKey('profile-group-hidden')),
-      );
+      optimizedMode
+          ? (visible ? child : const SizedBox.shrink())
+          : AnimatedSwitcher(
+              duration: const Duration(milliseconds: 540),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              layoutBuilder: (current, previous) => Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ...previous,
+                  if (current != null) current,
+                ],
+              ),
+              transitionBuilder: (child, animation) {
+                final opacity = CurvedAnimation(
+                    parent: animation,
+                    curve: const Interval(.34, 1, curve: Curves.easeInOut));
+                final height = CurvedAnimation(
+                    parent: animation,
+                    curve:
+                        const Interval(0, .32, curve: Curves.easeInOutCubic));
+                return ClipRect(
+                  child: SizeTransition(
+                    sizeFactor: height,
+                    axisAlignment: -1,
+                    child: FadeTransition(opacity: opacity, child: child),
+                  ),
+                );
+              },
+              child: visible
+                  ? KeyedSubtree(
+                      key: const ValueKey('profile-group-visible'),
+                      child: child)
+                  : const SizedBox.shrink(
+                      key: ValueKey('profile-group-hidden')),
+            );
 
   String _expiryLabel(DateTime expires) {
     final local = expires.toLocal();
@@ -8521,12 +8659,15 @@ exit 1
             pingMs = null;
             pingSamples = [];
           });
-          await _persist();
+          // Selection changes one preference. Rewriting the subscription
+          // and every profile can delay a switch before it even starts.
+          final saved = prefs?.setString('selectedProfile', profile.id);
           if (shouldSwitch) {
             await _switchActiveServer();
-          } else if (coreSettings.autoPing && mounted) {
+          } else if (!switchingServer && coreSettings.autoPing && mounted) {
             _checkConnection();
           }
+          await saved;
         },
         child: Padding(
             padding: EdgeInsets.symmetric(vertical: 1),
@@ -9142,12 +9283,21 @@ exit 1
       if (requiresReconnect && backend.state == VpnState.connected)
         pendingReconnect = true;
     });
-    final p = prefs ??= await SharedPreferences.getInstance();
-    await p.setString('coreSettings', jsonEncode(value.toJson()));
+    final write = _coreSettingsWrite.then((_) async {
+      final p = prefs ??= await SharedPreferences.getInstance();
+      final encoded = await compute(_encodeCoreSettings, value,
+          debugLabel: 'GhostBox save routing settings');
+      await p.setString('coreSettings', encoded);
+    });
+    _coreSettingsWrite = write.then<void>((_) {}, onError: (Object _) {});
+    await write;
   }
 
   Future<void> _applyRoutingSettings(CoreSettings value) async {
-    if (backend.state == VpnState.connecting) {
+    if (switchingServer ||
+        _disconnecting ||
+        _connectionPreparationInProgress ||
+        backend.state == VpnState.connecting) {
       _message('Подождите завершения подключения');
       return;
     }
@@ -9173,8 +9323,8 @@ exit 1
       if (mounted) setState(() {});
     }
     try {
-      if (reconnect) await _disconnectActive();
-      await _saveCore(value);
+      await _saveCore(value, requiresReconnect: false);
+      if (reconnect) await _disconnectActive(requireCoreStop: true);
       process?.settings = coreSettings;
       if (reconnect && selected != null) {
         await _toggle(allowDuringSwitch: true);
@@ -14010,11 +14160,13 @@ class _AnimatedProfileList extends StatefulWidget {
     super.key,
     required this.profiles,
     this.preferredMoveId,
+    required this.paginate,
     required this.itemBuilder,
   });
 
   final List<ServerProfile> profiles;
   final String? preferredMoveId;
+  final bool paginate;
   final Widget Function(ServerProfile profile, int index) itemBuilder;
 
   @override
@@ -14024,6 +14176,8 @@ class _AnimatedProfileList extends StatefulWidget {
 class _AnimatedProfileListState extends State<_AnimatedProfileList> {
   final GlobalKey<AnimatedListState> _listKey = GlobalKey<AnimatedListState>();
   late List<ServerProfile> _items;
+  static const _pageSize = 24;
+  int _page = 0;
 
   @override
   void initState() {
@@ -14034,6 +14188,10 @@ class _AnimatedProfileListState extends State<_AnimatedProfileList> {
   @override
   void didUpdateWidget(covariant _AnimatedProfileList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.paginate || oldWidget.paginate) {
+      _items = List<ServerProfile>.of(widget.profiles);
+      return;
+    }
     final oldIds = _items.map((profile) => profile.id).toList();
     final nextIds = widget.profiles.map((profile) => profile.id).toList();
     if (listEquals(oldIds, nextIds)) {
@@ -14190,15 +14348,55 @@ class _AnimatedProfileListState extends State<_AnimatedProfileList> {
   }
 
   @override
-  Widget build(BuildContext context) => AnimatedList(
-        key: _listKey,
-        initialItemCount: _items.length,
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        primary: false,
-        itemBuilder: (context, index, animation) =>
-            _animatedEntry(_items[index], index, animation),
-      );
+  Widget _pagedList() {
+    final count = widget.profiles.length;
+    if (count == 0) return const SizedBox.shrink();
+    final lastPage = (count - 1) ~/ _pageSize;
+    final page = _page.clamp(0, lastPage);
+    final start = page * _pageSize;
+    final end = math.min(start + _pageSize, count);
+    return Column(
+      children: [
+        for (var index = start; index < end; index++)
+          KeyedSubtree(
+            key: ValueKey(widget.profiles[index].id),
+            child: widget.itemBuilder(widget.profiles[index], index),
+          ),
+        if (lastPage > 0)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              IconButton(
+                tooltip: MaterialLocalizations.of(context).previousPageTooltip,
+                onPressed:
+                    page == 0 ? null : () => setState(() => _page = page - 1),
+                icon: const Icon(Icons.chevron_left),
+              ),
+              Text('${start + 1}–$end / $count'),
+              IconButton(
+                tooltip: MaterialLocalizations.of(context).nextPageTooltip,
+                onPressed: page == lastPage
+                    ? null
+                    : () => setState(() => _page = page + 1),
+                icon: const Icon(Icons.chevron_right),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget build(BuildContext context) => widget.paginate
+      ? _pagedList()
+      : AnimatedList(
+          key: _listKey,
+          initialItemCount: _items.length,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          primary: false,
+          itemBuilder: (context, index, animation) =>
+              _animatedEntry(_items[index], index, animation),
+        );
 }
 
 class _AmbientBackgroundPainter extends CustomPainter {
@@ -14337,3 +14535,12 @@ class _OutlinedSliderThumbShape extends SliderComponentShape {
     );
   }
 }
+
+CoreSettings _decodeCoreSettings(String raw) =>
+    CoreSettings.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+
+String _encodeCoreSettings(CoreSettings settings) =>
+    jsonEncode(settings.toJson());
+
+String _encodeRouteRules(List<String> rules) =>
+    const JsonEncoder.withIndent('  ').convert(rules);

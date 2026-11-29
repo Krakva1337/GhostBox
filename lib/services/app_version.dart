@@ -4,11 +4,11 @@ class AppVersion {
 
   static const version = String.fromEnvironment(
     'GHOSTBOX_VERSION',
-    defaultValue: '2.3.5',
+    defaultValue: '2.4.0',
   );
   static const build = String.fromEnvironment(
     'GHOSTBOX_BUILD',
-    defaultValue: '37',
+    defaultValue: '38',
   );
 
   static String get userAgent => 'GhostBox/$version (build $build)';

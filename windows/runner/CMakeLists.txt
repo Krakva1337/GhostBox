@@ -34,8 +34,8 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
-target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "shell32.lib" "gdiplus.lib" "ole32.lib")
-# runner.exe.manifest already declares requireAdministrator. Prevent MSVC from
+target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "shell32.lib" "gdiplus.lib" "ole32.lib" "advapi32.lib" "iphlpapi.lib" "ws2_32.lib")
+# runner.exe.manifest already declares an explicit UAC level. Prevent MSVC from
 # adding its default asInvoker UAC fragment, which makes mt.exe reject the
 # merged manifest with LNK1327.
 target_link_options(${BINARY_NAME} PRIVATE "/MANIFESTUAC:NO")

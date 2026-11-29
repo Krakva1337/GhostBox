@@ -125,6 +125,7 @@ class GhostBoxVpnService : VpnService(), CommandServerHandler {
     }
 
     private fun startCore(config: String, memoryMb: Int) {
+        val startedNs = android.os.SystemClock.elapsedRealtimeNanos()
         var phase = "initializing libbox"
         try {
             val setup = SetupOptions().apply {
@@ -154,6 +155,7 @@ class GhostBoxVpnService : VpnService(), CommandServerHandler {
                 }
             }
             if (stopping) return
+            val setupNs = android.os.SystemClock.elapsedRealtimeNanos()
             phase = "starting the sing-box command server"
             var server = commandServer
             val createdServer = server == null
@@ -170,6 +172,7 @@ class GhostBoxVpnService : VpnService(), CommandServerHandler {
                 }
                 return
             }
+            val commandServerNs = android.os.SystemClock.elapsedRealtimeNanos()
             tunEstablished = false
             phase = "installing the Android TUN interface"
             server.startOrReloadService(config, OverrideOptions())
@@ -177,6 +180,7 @@ class GhostBoxVpnService : VpnService(), CommandServerHandler {
             if (!tunEstablished) {
                 error("sing-box returned without asking Android to establish a TUN interface")
             }
+            val tunNs = android.os.SystemClock.elapsedRealtimeNanos()
             VpnStateStore.updateForCore(this, "sing-box") {
                 it.put("state", "connected")
                     .put("connectedAtMs", System.currentTimeMillis())
@@ -184,6 +188,12 @@ class GhostBoxVpnService : VpnService(), CommandServerHandler {
                 it.remove("startedAtMs")
             }
             updateNotification(connected = true)
+            VpnStateStore.appendLog(
+                this,
+                "perf core=sing-box setup_us=${(setupNs - startedNs) / 1000} " +
+                    "ipc_us=${(commandServerNs - setupNs) / 1000} " +
+                    "config_and_tun_us=${(tunNs - commandServerNs) / 1000}",
+            )
             Log.i(TAG, "sing-box VPN service started")
         } catch (error: Throwable) {
             val detail = "sing-box failed while $phase: ${error.message ?: error.javaClass.name}"

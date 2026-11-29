@@ -5,6 +5,8 @@ import 'core_settings.dart';
 /// Shared list importer. Amnezia's hostname is authoritative; its saved DNS
 /// answers are a cache and must not become permanent routes to shared CDNs.
 class RouteRuleList {
+  static final _separator = RegExp(r'[\s,;]+');
+
   static List<String> parse(String source) {
     final input = source.trim();
     if (input.isEmpty) return const [];
@@ -12,7 +14,7 @@ class RouteRuleList {
 
     void add(String token) {
       final normalized = CoreSettings.normalizeRoutePattern(token);
-      if (!CoreSettings.isValidRoutePattern(normalized)) {
+      if (!CoreSettings.isValidNormalizedRoutePattern(normalized)) {
         throw FormatException('Неверное правило маршрутизации: $token');
       }
       result.add(normalized);
@@ -24,7 +26,7 @@ class RouteRuleList {
         if (value.isEmpty || value.startsWith('#') || value.startsWith('//')) {
           continue;
         }
-        for (final token in value.split(RegExp(r'[\s,;]+'))) {
+        for (final token in value.split(_separator)) {
           if (token.isNotEmpty) add(token);
         }
       }

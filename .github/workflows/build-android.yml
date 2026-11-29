@@ -2,6 +2,16 @@ name: Build GhostBox for Android
 
 on:
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      GHOSTBOX_ANDROID_KEYSTORE_BASE64:
+        required: true
+      GHOSTBOX_ANDROID_KEY_ALIAS:
+        required: true
+      GHOSTBOX_ANDROID_STORE_PASSWORD:
+        required: true
+      GHOSTBOX_ANDROID_KEY_PASSWORD:
+        required: true
 
 permissions:
   contents: read
@@ -18,7 +28,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.2'
-          cache: false
+          cache: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -30,13 +40,33 @@ jobs:
         run: |
           for _ in {1..50}; do echo y; done | sdkmanager --licenses
           sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
-      - name: Build unsigned APK and Android cores
+      - name: Build and verify signed APK
         env:
-          GHOSTBOX_ANDROID_UNSIGNED: 'true'
-        run: ./tool/build_android.sh
+          GHOSTBOX_ANDROID_KEYSTORE_BASE64: ${{ secrets.GHOSTBOX_ANDROID_KEYSTORE_BASE64 }}
+          GHOSTBOX_ANDROID_STORE_PASSWORD: ${{ secrets.GHOSTBOX_ANDROID_STORE_PASSWORD }}
+          GHOSTBOX_ANDROID_KEY_ALIAS: ${{ secrets.GHOSTBOX_ANDROID_KEY_ALIAS }}
+          GHOSTBOX_ANDROID_KEY_PASSWORD: ${{ secrets.GHOSTBOX_ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$GHOSTBOX_ANDROID_KEYSTORE_BASE64" || -z "$GHOSTBOX_ANDROID_STORE_PASSWORD" ||
+                -z "$GHOSTBOX_ANDROID_KEY_ALIAS" || -z "$GHOSTBOX_ANDROID_KEY_PASSWORD" ]]; then
+            echo 'Configure all four Android release signing secrets to build an installable APK.' >&2
+            exit 1
+          fi
+
+          umask 077
+          export GHOSTBOX_ANDROID_KEYSTORE_FILE
+          GHOSTBOX_ANDROID_KEYSTORE_FILE="$(mktemp "$RUNNER_TEMP/ghostbox-release.XXXXXX")"
+          trap 'rm -f -- "$GHOSTBOX_ANDROID_KEYSTORE_FILE"' EXIT
+          printf '%s' "$GHOSTBOX_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$GHOSTBOX_ANDROID_KEYSTORE_FILE"
+          unset GHOSTBOX_ANDROID_KEYSTORE_BASE64
+          umask 022
+
+          ./tool/build_android.sh
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs \
+            dist/android/GhostBox-Android-universal.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: GhostBox-Android-universal-unsigned
+          name: GhostBox-Android-universal
           path: |
             dist/android/GhostBox-Android-universal.apk
             dist/android/GhostBox-Android-universal.apk.sha256

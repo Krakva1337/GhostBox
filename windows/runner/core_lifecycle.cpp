@@ -1,7 +1,11 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include "core_lifecycle.h"
 
 #include <flutter/standard_method_codec.h>
 #include <tlhelp32.h>
+#include <iphlpapi.h>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -58,8 +62,78 @@ CoreLifecycle::CoreLifecycle(flutter::BinaryMessenger* messenger) {
       &flutter::StandardMethodCodec::GetInstance());
   channel_->SetMethodCallHandler([this](const flutter::MethodCall<Value>& call,
       std::unique_ptr<flutter::MethodResult<Value>> result) {
+    if (call.method_name() == "isElevated") {
+      HANDLE token = nullptr;
+      TOKEN_ELEVATION elevation{};
+      DWORD size = 0;
+      if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        result->Error("token", "Cannot inspect GhostBox privileges.");
+        return;
+      }
+      const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation,
+                                          sizeof(elevation), &size);
+      CloseHandle(token);
+      if (!ok) {
+        result->Error("token", "Cannot read GhostBox elevation state.");
+        return;
+      }
+      result->Success(Value(elevation.TokenIsElevated != 0));
+      return;
+    }
+    if (call.method_name() == "tunnelCounters" ||
+        call.method_name() == "tunnelUp") {
+      const bool counters_requested = call.method_name() == "tunnelCounters";
+      MIB_IF_ROW2 row{};
+      if (ConvertInterfaceAliasToLuid(L"ghostbox0", &row.InterfaceLuid) ==
+              NO_ERROR &&
+          GetIfEntry2(&row) == NO_ERROR) {
+        if (counters_requested) {
+          const Map counters{
+              {Value("received"), Value(static_cast<int64_t>(row.InOctets))},
+              {Value("sent"), Value(static_cast<int64_t>(row.OutOctets))},
+          };
+          result->Success(Value(counters));
+        } else {
+          result->Success(Value(row.OperStatus == IfOperStatusUp));
+        }
+        return;
+      }
+      if (counters_requested) {
+        result->Success();
+      } else {
+        result->Success(Value(false));
+      }
+      return;
+    }
     const auto* args = std::get_if<Map>(call.arguments());
     if (!args) { result->Error("arguments", "Expected a map."); return; }
+    if (call.method_name() == "tunnelRoute") {
+      const auto entry = args->find(Value("address"));
+      const auto* address = entry == args->end() ? nullptr :
+          std::get_if<std::string>(&entry->second);
+      SOCKADDR_INET destination{};
+      if (address && InetPtonA(AF_INET, address->c_str(),
+                               &destination.Ipv4.sin_addr) == 1) {
+        destination.si_family = AF_INET;
+      } else if (address && InetPtonA(AF_INET6, address->c_str(),
+                                      &destination.Ipv6.sin6_addr) == 1) {
+        destination.si_family = AF_INET6;
+      } else {
+        result->Error("arguments", "Invalid route probe address.");
+        return;
+      }
+      NET_LUID tunnel{};
+      NET_IFINDEX tunnel_index = 0;
+      DWORD best_index = 0;
+      const bool routed =
+          ConvertInterfaceAliasToLuid(L"ghostbox0", &tunnel) == NO_ERROR &&
+          ConvertInterfaceLuidToIndex(&tunnel, &tunnel_index) == NO_ERROR &&
+          GetBestInterfaceEx(reinterpret_cast<sockaddr*>(&destination),
+                             &best_index) == NO_ERROR &&
+          best_index == tunnel_index;
+      result->Success(Value(routed));
+      return;
+    }
     if (call.method_name() == "trackCore") {
       const auto pid_entry = args->find(Value("pid"));
       const auto path_entry = args->find(Value("executable"));
@@ -117,7 +191,7 @@ CoreLifecycle::CoreLifecycle(flutter::BinaryMessenger* messenger) {
       if (Process32FirstW(snapshot, &process_entry)) do {
         if (!IsCore(process_entry.szExeFile)) continue;
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-            PROCESS_TERMINATE | SYNCHRONIZE, FALSE, process_entry.th32ProcessID);
+            SYNCHRONIZE, FALSE, process_entry.th32ProcessID);
         if (!process) {
           if (GetLastError() == ERROR_INVALID_PARAMETER) continue;
           // A matching image name we cannot inspect might be a bundled core.
@@ -138,8 +212,13 @@ CoreLifecycle::CoreLifecycle(flutter::BinaryMessenger* messenger) {
           // parent. Switching profiles must leave no copy of the selected
           // bundled Xray/sing-box executable alive before the next starts.
           if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
-            if (!TerminateProcess(process, 0) &&
-                WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+            HANDLE writable = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                FALSE, process_entry.th32ProcessID);
+            const bool terminated = writable &&
+                SamePath(path, ImagePath(writable)) && TerminateProcess(writable, 0);
+            if (writable) CloseHandle(writable);
+            if (!terminated && WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
               failed = true;
               CloseHandle(process);
               continue;

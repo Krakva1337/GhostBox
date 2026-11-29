@@ -89,11 +89,26 @@ class CoreSettings {
   List<String> get proxyDomains => _withPresets(_proxyDomains, proxyPresetIds);
   List<String> get directDomains =>
       _withPresets(_directDomains, directPresetIds);
-  List<String> _withPresets(List<String> manual, List<String> ids) => {
-        ...manual,
-        for (final preset in availableRoutingPresets)
-          if (ids.contains(preset.id)) ...preset.domains,
-      }.toList();
+  List<String> _withPresets(List<String> manual, List<String> ids) {
+    if (ids.isEmpty) return manual;
+    final selected = ids.toSet();
+    return {
+      ...manual,
+      for (final preset in availableRoutingPresets)
+        if (selected.contains(preset.id)) ...preset.domains,
+    }.toList(growable: false);
+  }
+
+  /// Resolve the selected lists before sending settings to a config isolate.
+  /// Bundled assets are loaded by the UI isolate and aren't isolate globals.
+  CoreSettings forCoreConfig() => copyWith(
+        directDomains: routing == 'exclude' ? directDomains : const [],
+        proxyDomains: routing == 'rules' ? proxyDomains : const [],
+        routingPresets: const [],
+        proxyPresetIds: const [],
+        directPresetIds: const [],
+      );
+
   final int memoryMb, localPort;
 
   static int clampMemoryMb(int value) =>
@@ -217,7 +232,7 @@ class CoreSettings {
     List<String> routePatterns(String key) => (data[key] as List? ?? const [])
         .whereType<String>()
         .map(normalizeRoutePattern)
-        .where(isValidRoutePattern)
+        .where(isValidNormalizedRoutePattern)
         .toSet()
         .toList();
     List<String> appIds(String key) => (data[key] as List? ?? const [])
@@ -394,24 +409,25 @@ class CoreSettings {
     if (pattern.startsWith('.') && !pattern.startsWith('*.')) {
       pattern = '*$pattern';
     }
-    pattern = pattern.replaceFirst(RegExp(r'\.$'), '');
+    if (pattern.endsWith('.'))
+      pattern = pattern.substring(0, pattern.length - 1);
     return exact ? 'full:$pattern' : pattern;
   }
 
-  static bool isValidRoutePattern(String value) {
-    final pattern = normalizeRoutePattern(value);
+  static bool isValidRoutePattern(String value) =>
+      isValidNormalizedRoutePattern(normalizeRoutePattern(value));
+
+  static bool isValidNormalizedRoutePattern(String pattern) {
     if (pattern.startsWith('app:')) {
       return isValidAppRouteTarget(pattern);
     }
     if (pattern.startsWith('full:')) {
       return isValidDomain(pattern.substring(5));
     }
-    if (_isIpOrCidr(pattern)) return true;
     if (pattern.startsWith('*.')) {
-      final suffix = pattern.substring(2);
-      return _isValidDomainName(suffix, allowSingleLabel: true);
+      return _isValidDomainName(pattern.substring(2), allowSingleLabel: true);
     }
-    return isValidDomain(pattern);
+    return _isIpOrCidr(pattern) || isValidDomain(pattern);
   }
 
   /// Android package selectors use `app:<applicationId>` in split lists.
@@ -423,13 +439,18 @@ class CoreSettings {
     return isValidAppPackageName(normalized.substring(4));
   }
 
+  static final _packageSegment = RegExp(r'^[a-z][a-z0-9_]*$');
+  static final _ipv4Candidate = RegExp(r'^[0-9.]+$');
+  static final _cidrPrefix = RegExp(r'^\d{1,3}$');
+  static final _domainLabel = RegExp(r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$');
+
   static bool isValidAppPackageName(String packageName) {
     final normalized = packageName.trim().toLowerCase();
     if (normalized.length > 255) return false;
     final segments = normalized.split('.');
     if (segments.length < 2) return false;
-    return segments.every((segment) =>
-        segment.length <= 63 && RegExp(r'^[a-z][a-z0-9_]*$').hasMatch(segment));
+    return segments.every(
+        (segment) => segment.length <= 63 && _packageSegment.hasMatch(segment));
   }
 
   static String routeSuffix(String value) =>
@@ -438,8 +459,12 @@ class CoreSettings {
   static bool isIpRoute(String value) =>
       _isIpOrCidr(normalizeRoutePattern(value));
 
-  static String routeIp(String value) {
-    final pattern = normalizeRoutePattern(value);
+  static bool isNormalizedIpRoute(String pattern) => _isIpOrCidr(pattern);
+
+  static String routeIp(String value) =>
+      normalizedRouteIp(normalizeRoutePattern(value));
+
+  static String normalizedRouteIp(String pattern) {
     if (pattern.contains('/')) return pattern;
     final address = InternetAddress.tryParse(pattern);
     if (address == null) return pattern;
@@ -447,13 +472,16 @@ class CoreSettings {
   }
 
   static bool _isIpOrCidr(String value) {
+    if (!value.contains(':') &&
+        !value.contains('/') &&
+        !_ipv4Candidate.hasMatch(value)) return false;
     if (value.contains('%')) return false;
     final parts = value.split('/');
     if (parts.length > 2) return false;
     final address = InternetAddress.tryParse(parts.first);
     if (address == null) return false;
     if (parts.length == 1) return true;
-    if (!RegExp(r'^\d{1,3}$').hasMatch(parts.last)) return false;
+    if (!_cidrPrefix.hasMatch(parts.last)) return false;
     final prefix = int.tryParse(parts.last);
     if (prefix == null) return false;
     final maxPrefix = address.type == InternetAddressType.IPv4 ? 32 : 128;
@@ -465,8 +493,7 @@ class CoreSettings {
     if (value.isEmpty || value.length > 253) return false;
     final labels = value.split('.');
     if (!allowSingleLabel && labels.length < 2) return false;
-    return labels.every((label) =>
-        label.length <= 63 &&
-        RegExp(r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$').hasMatch(label));
+    return labels
+        .every((label) => label.length <= 63 && _domainLabel.hasMatch(label));
   }
 }

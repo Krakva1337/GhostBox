@@ -1217,6 +1217,25 @@ class MainActivity : FlutterActivity() {
                 .orEmpty()
 
         try {
+            // Most first connects have no leftover isolated VPN service. Avoid
+            // starting a cleanup worker (and repeatedly querying ActivityManager)
+            // in that common case; still normalize persisted state before start.
+            if (liveChildren().isEmpty()) {
+                VpnStateStore.update(this) {
+                    it.put("state", "disconnected")
+                        .put("xrayProxyState", "disconnected")
+                        .put("singBoxStopComplete", true)
+                        .put("xrayStopComplete", true)
+                    it.remove("connectedAtMs")
+                    it.remove("startedAtMs")
+                    it.remove("xrayProxyStartedAtMs")
+                    it.remove("error")
+                    it.remove("xrayProxyError")
+                }
+                result.success(null)
+                return
+            }
+
             VpnStateStore.update(this) {
                 it.put("state", "stopping")
                     .put("xrayProxyState", "stopping")
@@ -1254,9 +1273,9 @@ class MainActivity : FlutterActivity() {
 
         Thread({
             try {
-                val gracefulDeadline = System.currentTimeMillis() + 2_500L
+                val gracefulDeadline = android.os.SystemClock.elapsedRealtime() + 2_500L
                 while (
-                    System.currentTimeMillis() < gracefulDeadline &&
+                    android.os.SystemClock.elapsedRealtime() < gracefulDeadline &&
                     liveChildren().isNotEmpty()
                 ) {
                     Thread.sleep(100L)
@@ -1274,9 +1293,9 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
-                val exitDeadline = System.currentTimeMillis() + 3_000L
+                val exitDeadline = android.os.SystemClock.elapsedRealtime() + 3_000L
                 var stillRunning = liveChildren()
-                while (System.currentTimeMillis() < exitDeadline && stillRunning.isNotEmpty()) {
+                while (android.os.SystemClock.elapsedRealtime() < exitDeadline && stillRunning.isNotEmpty()) {
                     Thread.sleep(100L)
                     stillRunning = liveChildren()
                 }
@@ -1361,9 +1380,9 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
-                val gracefulDeadline = System.currentTimeMillis() + 1_000L
+                val gracefulDeadline = android.os.SystemClock.elapsedRealtime() + 1_000L
                 while (
-                    System.currentTimeMillis() < gracefulDeadline &&
+                    android.os.SystemClock.elapsedRealtime() < gracefulDeadline &&
                     liveChildren().isNotEmpty()
                 ) {
                     Thread.sleep(100L)
@@ -1378,9 +1397,9 @@ class MainActivity : FlutterActivity() {
                     android.os.Process.killProcess(process.pid)
                 }
 
-                val exitDeadline = System.currentTimeMillis() + 4_000L
+                val exitDeadline = android.os.SystemClock.elapsedRealtime() + 4_000L
                 var remaining = liveChildren()
-                while (System.currentTimeMillis() < exitDeadline && remaining.isNotEmpty()) {
+                while (android.os.SystemClock.elapsedRealtime() < exitDeadline && remaining.isNotEmpty()) {
                     Thread.sleep(100L)
                     remaining = liveChildren()
                 }

@@ -206,85 +206,12 @@ jobs:
           retention-days: 14
 
   android-universal:
-    name: Android universal APK
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.2'
-          cache: true
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: android-actions/setup-android@v4
-        with:
-          packages: platform-tools
-      - name: Install Android SDK and NDK
-        run: |
-          for _ in {1..50}; do echo y; done | sdkmanager --licenses
-          sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
-      - name: Build universal APK and Android cores
-        env:
-          GHOSTBOX_ANDROID_UNSIGNED: 'true'
-        run: ./tool/build_android.sh
-      - name: Sign Android APK when the release keystore is configured
-        env:
-          GHOSTBOX_ANDROID_KEYSTORE_BASE64: ${{ secrets.GHOSTBOX_ANDROID_KEYSTORE_BASE64 }}
-          GHOSTBOX_ANDROID_KEY_ALIAS: ${{ secrets.GHOSTBOX_ANDROID_KEY_ALIAS }}
-          GHOSTBOX_ANDROID_STORE_PASSWORD: ${{ secrets.GHOSTBOX_ANDROID_STORE_PASSWORD }}
-          GHOSTBOX_ANDROID_KEY_PASSWORD: ${{ secrets.GHOSTBOX_ANDROID_KEY_PASSWORD }}
-        run: |
-          apk=dist/android/GhostBox-Android-universal.apk
-          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          configured=0
-          for value in "$GHOSTBOX_ANDROID_KEYSTORE_BASE64" "$GHOSTBOX_ANDROID_KEY_ALIAS" \
-                       "$GHOSTBOX_ANDROID_STORE_PASSWORD" "$GHOSTBOX_ANDROID_KEY_PASSWORD"; do
-            if [[ -n "$value" ]]; then configured=$((configured + 1)); fi
-          done
-          if [[ "$configured" -eq 0 ]]; then
-            echo 'Android signing secrets are not configured; publishing the APK for manual download only.'
-          elif [[ "$configured" -ne 4 ]]; then
-            echo 'All four Android signing secrets are required.' >&2
-            exit 1
-          else
-            keystore="$RUNNER_TEMP/ghostbox-release.jks"
-            printf '%s' "$GHOSTBOX_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
-            export GHOSTBOX_SIGN_STORE_PASSWORD="$GHOSTBOX_ANDROID_STORE_PASSWORD"
-            export GHOSTBOX_SIGN_KEY_PASSWORD="$GHOSTBOX_ANDROID_KEY_PASSWORD"
-            "$apksigner" sign --ks "$keystore" --ks-key-alias "$GHOSTBOX_ANDROID_KEY_ALIAS" \
-              --ks-pass env:GHOSTBOX_SIGN_STORE_PASSWORD \
-              --key-pass env:GHOSTBOX_SIGN_KEY_PASSWORD "$apk"
-            "$apksigner" verify --verbose "$apk"
-            rm -f "$keystore"
-          fi
-          sha256sum "$apk" > "$apk.sha256"
-      - name: Verify APK signature state
-        run: |
-          apk=dist/android/GhostBox-Android-universal.apk
-          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          test -s "$apk"
-          if "$apksigner" verify "$apk" >/dev/null 2>&1; then
-            "$apksigner" verify --print-certs "$apk"
-          elif unzip -Z1 "$apk" | grep -Eiq '^META-INF/.*\.(RSA|DSA|EC|SF)$'; then
-            echo 'APK signature files exist, but apksigner could not verify the APK.' >&2
-            exit 1
-          else
-            echo 'APK is unsigned; Android PackageInstaller will require a matching signing certificate before an update can install.'
-          fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: GhostBox-Android-universal
-          path: |
-            dist/android/GhostBox-Android-universal.apk
-            dist/android/GhostBox-Android-universal.apk.sha256
-          if-no-files-found: error
-          retention-days: 14
+    uses: ./.github/workflows/build-android.yml
+    secrets:
+      GHOSTBOX_ANDROID_KEYSTORE_BASE64: ${{ secrets.GHOSTBOX_ANDROID_KEYSTORE_BASE64 }}
+      GHOSTBOX_ANDROID_KEY_ALIAS: ${{ secrets.GHOSTBOX_ANDROID_KEY_ALIAS }}
+      GHOSTBOX_ANDROID_STORE_PASSWORD: ${{ secrets.GHOSTBOX_ANDROID_STORE_PASSWORD }}
+      GHOSTBOX_ANDROID_KEY_PASSWORD: ${{ secrets.GHOSTBOX_ANDROID_KEY_PASSWORD }}
 
   publish-alpha-release:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)

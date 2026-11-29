@@ -41,7 +41,7 @@ void main() {
         (await SharedPreferences.getInstance())
             .getString('appearance.fontFamily'),
         'DejaVu Serif');
-    await tester.tap(find.widgetWithText(ChoiceChip, 'Северное сияние'));
+    await tester.tap(find.widgetWithText(FilterChip, 'Северное сияние'));
     await tester.pumpAndSettle();
     expect(controller.backgroundEffect, 'aurora');
     expect(

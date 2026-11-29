@@ -24,3 +24,11 @@ target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
+
+
+# Monitor virtual desktop changes on X11 when the development headers exist.
+pkg_check_modules(X11 QUIET IMPORTED_TARGET x11)
+if(X11_FOUND)
+  target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::X11)
+  target_compile_definitions(${BINARY_NAME} PRIVATE GHOSTBOX_HAS_X11)
+endif()

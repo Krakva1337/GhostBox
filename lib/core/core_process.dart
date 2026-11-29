@@ -41,6 +41,7 @@ class CoreProcessBackend implements VpnBackend {
   bool _shouldStayConnected = false;
   bool _initializing = false;
   bool _recoveryInProgress = false;
+  int _generation = 0;
   int? _macElevatedPid;
   File? _macElevatedLog;
   Timer? _macElevatedMonitor;
@@ -51,6 +52,10 @@ class CoreProcessBackend implements VpnBackend {
   int _restartCount = 0;
   CoreSettings settings = const CoreSettings();
   String? _lastError;
+  String? _cachedProfile;
+  Map<String, dynamic>? _cachedSettings;
+  List<String>? _cachedAdBlockDomains;
+  (String, bool)? _cachedConfig;
   final List<String> _logs = <String>[];
   Future<void> _coreLogWriteQueue = Future<void>.value();
   void Function(String message, {bool error})? onRecoveryNotice;
@@ -125,78 +130,13 @@ class CoreProcessBackend implements VpnBackend {
   /// vendor directories; never signal unrelated system/user Xray processes.
   static Future<void> _stopLinuxGhostBoxOrphanCores() async {
     if (!Platform.isLinux) return;
-    final home = Platform.environment['HOME'];
-    final vendorDirectories = <String>{};
-    void addVendorDirectory(String? path) {
-      if (path == null || path.isEmpty) return;
-      vendorDirectories.add(File(path).absolute.path);
-    }
-
-    final override = Platform.environment['GHOSTBOX_VENDOR_DIR'];
-    if (override != null && override.isNotEmpty) {
-      addVendorDirectory('$override/bin');
-    }
-    String? installedReleaseRoot;
-    if (home != null && home.isNotEmpty) {
-      final dataHome =
-          Platform.environment['XDG_DATA_HOME'] ?? '$home/.local/share';
-      addVendorDirectory('$dataHome/ghostbox-appimage/vendor/bin');
-      addVendorDirectory('$home/.local/opt/ghostbox/AppDir/vendor/bin');
-      addVendorDirectory('$home/.local/opt/ghostbox/vendor/bin');
-      installedReleaseRoot =
-          Directory('$home/.local/opt/ghostbox/releases').absolute.path;
-      final releases = Directory(installedReleaseRoot);
-      if (await releases.exists()) {
-        await for (final entity in releases.list(followLinks: false)) {
-          if (entity is Directory) {
-            addVendorDirectory('${entity.path}/vendor/bin');
-          }
-        }
-      }
-    }
-
-    final corePaths = <String>{};
-    for (final directory in vendorDirectories) {
-      for (final name in const ['xray', 'sing-box']) {
-        final path = '$directory/$name';
-        final file = File(path);
-        corePaths.add(file.absolute.path);
-        if (await file.exists()) {
-          try {
-            corePaths.add(await file.resolveSymbolicLinks());
-          } on FileSystemException {
-            corePaths.add(file.absolute.path);
-          }
-        }
-      }
-    }
-    if (corePaths.isEmpty) return;
-
-    final proc = Directory('/proc');
-    if (!await proc.exists()) return;
-    await for (final entry in proc.list(followLinks: false)) {
-      final pid = int.tryParse(entry.uri.pathSegments.last);
-      if (pid == null || pid <= 1) continue;
-      final executableLink = Link('/proc/$pid/exe');
-      String target;
-      try {
-        target = await executableLink.target();
-      } on FileSystemException {
-        continue;
-      }
-      final deletedSuffix = ' (deleted)';
-      if (target.endsWith(deletedSuffix)) {
-        target = target.substring(0, target.length - deletedSuffix.length);
-      }
-      final absoluteTarget = File(target).absolute.path;
-      final isKnownInstalledRelease = installedReleaseRoot != null &&
-          absoluteTarget.startsWith('$installedReleaseRoot/') &&
-          RegExp(r'^.+/[^/]+/vendor/bin/(xray|sing-box)$')
-              .hasMatch(absoluteTarget.substring(installedReleaseRoot.length));
-      if (!corePaths.contains(absoluteTarget) && !isKnownInstalledRelease) {
-        continue;
-      }
-      await _terminateLinuxCore(pid, absoluteTarget);
+    final candidates = await compute(
+      _linuxOrphanCandidates,
+      null,
+      debugLabel: 'GhostBox orphan scan',
+    );
+    for (final (pid, executable) in candidates) {
+      await _terminateLinuxCore(pid, executable);
     }
   }
 
@@ -335,7 +275,11 @@ class CoreProcessBackend implements VpnBackend {
 
   @override
   Future<void> connect(String profile) => _serializeCoreOperation(() async {
+        final cleanup = Stopwatch()..start();
         await _stopAllRunningCores();
+        _writeLifecycleLog(
+          'perf stage=core_cleanup total_us=${cleanup.elapsedMicroseconds}',
+        );
         await _connect(profile);
       });
 
@@ -357,6 +301,7 @@ class CoreProcessBackend implements VpnBackend {
         throw StateError(_lastError!);
       }
     }
+    _generation++;
     _shouldStayConnected = true;
     _initializing = true;
     _recoveryInProgress = false;
@@ -365,31 +310,20 @@ class CoreProcessBackend implements VpnBackend {
     _lastError = null;
     _logs.clear();
     Object? lastError;
-    for (var attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await _startProcess(profile);
+      _initializing = false;
+      return;
+    } on Object catch (error) {
+      lastError = error;
+      _process = null;
       try {
-        await _startProcess(profile);
-        _initializing = false;
-        return;
-      } on Object catch (error) {
-        lastError = error;
-        _process = null;
-        try {
-          await _rollbackMacElevatedStart();
-        } on Object catch (rollbackError) {
-          lastError =
-              StateError('$error; macOS TUN rollback failed: $rollbackError');
-          break;
-        }
-        await _cleanupConfig();
-        final retryable = error is ProcessException ||
-            (error is FormatException &&
-                error.message
-                    .startsWith('Ядро завершилось сразу после запуска'));
-        if (attempt == 3 || !retryable) break;
-        _writeLifecycleLog(
-            'Ядро $name не запустилось; повторная попытка ${attempt + 1}/3 через ${attempt} сек.');
-        await Future<void>.delayed(Duration(seconds: attempt));
+        await _rollbackMacElevatedStart();
+      } on Object catch (rollbackError) {
+        lastError =
+            StateError('$error; macOS TUN rollback failed: $rollbackError');
       }
+      await _cleanupConfig();
     }
     _initializing = false;
     _shouldStayConnected = false;
@@ -399,16 +333,26 @@ class CoreProcessBackend implements VpnBackend {
   }
 
   Future<void> _startProcess(String profile) async {
-    if (!executableAvailable) {
+    final timer = Stopwatch()..start();
+    var previous = 0;
+    void stage(String name) {
+      final elapsed = timer.elapsedMicroseconds;
+      _writeLifecycleLog(
+          'perf stage=$name us=${elapsed - previous} total_us=$elapsed');
+      previous = elapsed;
+    }
+
+    final binary = File(executable).absolute;
+    if (!await binary.exists()) {
       throw ProcessException(executable, const [],
           'Core binary not found. Run tool/fetch_cores.sh first.');
     }
     final tunMode =
         settings.connectionMode == 'tun' || settings.connectionMode == 'mixed';
     if (Platform.isWindows && name == 'sing-box' && tunMode) {
-      final wintun = File(
-          '${File(executable).parent.path}${Platform.pathSeparator}wintun.dll');
-      if (!wintun.existsSync()) {
+      final wintun =
+          File('${binary.parent.path}${Platform.pathSeparator}wintun.dll');
+      if (!await wintun.exists()) {
         throw const FormatException(
             'Для TUN в Windows рядом с sing-box.exe нужен vendor/bin/wintun.dll. Переустановите GhostBox из полного Windows installer или ZIP.');
       }
@@ -422,61 +366,64 @@ class CoreProcessBackend implements VpnBackend {
       _logs.add(
           'Эта сборка sing-box не поддерживает uTLS. Отпечаток браузера не применяется; для него выберите Xray.');
     }
-    final config = await compute<Map<String, Object?>, Map<String, dynamic>>(
-      _buildConfigInBackground,
-      <String, Object?>{
-        'name': name,
-        'profile': serverProfile.toJson(),
-        'settings': settings.toJson(),
-        'adBlockDomains': settings.adBlockDomains,
-      },
-      debugLabel: 'GhostBox connection config',
-    );
-    final splitEntries = settings.routing == 'exclude'
-        ? settings.directDomains
-        : settings.proxyDomains;
-    if (settings.routing == 'exclude' || settings.routing == 'rules') {
-      final domainCount =
-          splitEntries.where((value) => !CoreSettings.isIpRoute(value)).length;
-      final networkCount = splitEntries.where(CoreSettings.isIpRoute).length;
-      _logs.add(
-          'Split routing: ${settings.routing}, $domainCount domain rules, $networkCount IP/CIDR rules. Domains match DNS answers and visible HTTP/TLS/QUIC hostnames; CIDRs match destination addresses directly. Encrypted DNS and ECH can hide domain names.');
+    stage('binary_and_profile');
+    final configSettings = settings.forCoreConfig();
+    final settingsKey = configSettings.toJson();
+    final adBlockDomains = configSettings.adBlockDomains;
+    final previousSettings = _cachedSettings;
+    final cacheHit = _cachedConfig != null &&
+        _cachedProfile == profile &&
+        previousSettings != null &&
+        settingsKey.entries.every((entry) {
+          final current = entry.value;
+          final previous = previousSettings[entry.key];
+          return current is List && previous is List
+              ? listEquals(current, previous)
+              : current == previous;
+        }) &&
+        listEquals(_cachedAdBlockDomains, adBlockDomains);
+    final config = cacheHit
+        ? _cachedConfig!
+        : await compute(
+            _buildConfigInBackground,
+            (name, serverProfile, configSettings),
+            debugLabel: 'GhostBox connection config',
+          );
+    if (!cacheHit) {
+      _cachedProfile = profile;
+      _cachedSettings = settingsKey;
+      _cachedAdBlockDomains = adBlockDomains;
+      _cachedConfig = config;
     }
+    stage(cacheHit ? 'config_cache' : 'config_build');
     await _cleanupConfig();
     _runtimeDirectory = await Directory.systemTemp.createTemp('ghostbox-core-');
     _runtimeConfig = File('${_runtimeDirectory!.path}/config.json');
-    await _runtimeConfig!
-        .writeAsString(const JsonEncoder.withIndent('  ').convert(config));
-    final check = await Process.run(
-        executable,
-        name == 'sing-box'
-            ? ['check', '-c', _runtimeConfig!.path]
-            : ['run', '-test', '-c', _runtimeConfig!.path],
-        workingDirectory: File(executable).parent.path);
-    if (check.exitCode != 0) {
-      throw FormatException(_configError(
-        serverProfile,
-        '${check.stderr}\n${check.stdout}',
-      ));
-    }
+    await _runtimeConfig!.writeAsString(config.$1);
+    stage('config_write');
+    // Both cores parse and validate their config as part of `run`. Running a
+    // separate `check`/`-test` process first loaded the core twice for every
+    // connect and server switch. The live process below remains monitored for
+    // an early exit, whose captured output feeds the same startup diagnostics.
     if (Platform.isMacOS && tunMode) {
       await _startMacElevated(serverProfile);
       return;
     }
     _process = await Process.start(
-      executable,
+      binary.path,
       ['run', '-c', _runtimeConfig!.path],
       // Wintun is loaded dynamically by sing-box. Keep its executable
       // directory as the working directory so Windows DLL loading also works
       // when GhostBox was launched from a shortcut or the Start menu with an
       // unrelated current directory.
-      workingDirectory: File(executable).parent.path,
+      workingDirectory: binary.parent.path,
       runInShell: false,
       environment: {'GOMEMLIMIT': '${settings.memoryMb}MiB'},
     );
+    stage('process_spawn');
     _runningCores.add(this);
     try {
-      await onProcessStarted?.call(_process!.pid, executable);
+      await onProcessStarted?.call(_process!.pid, binary.path);
     } on Object {
       final unsupervised = _process!;
       _process = null;
@@ -509,12 +456,13 @@ class CoreProcessBackend implements VpnBackend {
         _state = VpnState.disconnected;
         return;
       }
-      _lastError =
-          'Ядро завершилось с кодом $code: ${_logs.isEmpty ? 'см. журнал' : _logs.last}';
       if (_initializing) {
+        _lastError = _configError(serverProfile, _logs.join('\n'));
         _state = VpnState.error;
         return;
       }
+      _lastError =
+          'Ядро завершилось с кодом $code: ${_logs.isEmpty ? 'см. журнал' : _logs.last}';
       if (_recoveryInProgress) return;
       _state = VpnState.connecting;
       _recoveryInProgress = true;
@@ -524,24 +472,34 @@ class CoreProcessBackend implements VpnBackend {
         'Ядро неожиданно остановилось. Перезапускаю VPN…',
         error: false,
       );
-      unawaited(_recoverProcess(profile));
+      unawaited(_recoverProcess(profile, _generation));
     });
-    if (Platform.isWindows && name == 'sing-box' && tunMode) {
-      try {
-        await _waitForWindowsTunReady(running);
-      } on Object {
-        if (_process == running) {
-          _process = null;
-          running.kill(ProcessSignal.sigkill);
-          await running.exitCode.timeout(const Duration(seconds: 5));
-          _runningCores.remove(this);
-          _startedAt = null;
-        }
-        rethrow;
+    try {
+      if (Platform.isWindows && name == 'sing-box' && tunMode) {
+        await _waitForStartup(running, WindowsCoreLifecycle.tunnelUp);
+      } else if (config.$2) {
+        await _waitForLocalListener(running);
+      } else if (tunMode && Platform.isLinux) {
+        await _waitForStartup(
+            running, Directory('/sys/class/net/ghostbox0').exists);
+      } else {
+        // Custom configurations may have no app-owned readiness endpoint.
+        await Future<void>.delayed(const Duration(milliseconds: 350));
       }
-    } else {
-      await Future<void>.delayed(const Duration(milliseconds: 350));
+    } on Object {
+      if (_process == running) {
+        _process = null;
+        running.kill(ProcessSignal.sigkill);
+        await running.exitCode.timeout(const Duration(seconds: 5));
+        _runningCores.remove(this);
+        _startedAt = null;
+      }
+      await _stdout?.cancel();
+      await _stderr?.cancel();
+      _stdout = _stderr = null;
+      rethrow;
     }
+    stage('local_readiness');
     if (_process != running) {
       throw FormatException(_lastError ??
           'Ядро завершилось сразу после запуска. Проверьте журнал и локальный порт.');
@@ -551,45 +509,30 @@ class CoreProcessBackend implements VpnBackend {
     _restartCount = 0;
   }
 
-  Future<void> _waitForWindowsTunReady(Process running) async {
-    const script = r'''
-$ErrorActionPreference = 'Stop'
-$timer = [Diagnostics.Stopwatch]::StartNew()
-while ($timer.Elapsed.TotalSeconds -lt 20) {
-  $adapter = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
-    Where-Object { $_.Name -eq 'ghostbox0' -and $_.OperationalStatus -eq 'Up' } |
-    Select-Object -First 1
-  if ($adapter) { exit 0 }
-  Start-Sleep -Milliseconds 250
-}
-exit 1
-''';
-    final checker = await Process.start('powershell.exe', [
-      '-NoLogo',
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      script,
-    ]);
-    unawaited(checker.stdout.drain<void>());
-    unawaited(checker.stderr.drain<void>());
-    try {
-      final ready = await Future.any<bool>([
-        checker.exitCode.then((code) => code == 0),
-        running.exitCode.then((_) => false),
-      ]).timeout(const Duration(seconds: 25), onTimeout: () => false);
-      if (!ready || _process != running) {
-        throw FormatException(_lastError ??
-            'Не удалось поднять Windows TUN ghostbox0: ${_logs.isEmpty ? 'ядро не подтвердило запуск интерфейса' : _logs.last}');
-      }
-    } finally {
-      checker.kill();
-      try {
-        await checker.exitCode.timeout(const Duration(seconds: 2));
-      } on TimeoutException {
-        checker.kill(ProcessSignal.sigkill);
-      }
+  Future<void> _waitForLocalListener(Process running) =>
+      _waitForStartup(running, () async {
+        try {
+          final socket = await Socket.connect(
+            InternetAddress.loopbackIPv4,
+            settings.localPort,
+            timeout: const Duration(milliseconds: 250),
+          );
+          socket.destroy();
+          return true;
+        } on SocketException {
+          return false;
+        }
+      });
+
+  Future<void> _waitForStartup(
+      Process running, Future<bool> Function() isReady) async {
+    final timer = Stopwatch()..start();
+    while (_process == running && timer.elapsed < const Duration(seconds: 20)) {
+      if (await isReady()) return;
+      await Future<void>.delayed(const Duration(milliseconds: 20));
     }
+    throw FormatException(_lastError ??
+        'Ядро не подтвердило готовность: ${_logs.isEmpty ? 'см. журнал' : _logs.last}');
   }
 
   Future<void> _startMacElevated(ServerProfile profile) async {
@@ -797,7 +740,7 @@ exit 1
     _writeLifecycleLog('macOS TUN ядро завершилось; пробую поднять снова');
     onRecoveryNotice?.call('Ядро неожиданно остановилось. Перезапускаю VPN…',
         error: false);
-    unawaited(_recoverProcess(jsonEncode(profile.toJson())));
+    unawaited(_recoverProcess(jsonEncode(profile.toJson()), _generation));
   }
 
   Future<void> _readMacElevatedLog(ServerProfile profile) async {
@@ -928,19 +871,19 @@ end try
     return (exitCode, await stdoutFuture, await stderrFuture);
   }
 
-  Future<void> _recoverProcess(String profile) async {
+  Future<void> _recoverProcess(String profile, int generation) async {
     const delays = [500, 1200, 2500];
     for (final delayMs in delays) {
-      if (!_shouldStayConnected) break;
+      if (!_shouldStayConnected || generation != _generation) break;
       _restartCount++;
       _writeLifecycleLog(
           'Повторный запуск ядра $_restartCount/${delays.length} через ${delayMs}мс');
       await Future<void>.delayed(Duration(milliseconds: delayMs));
-      if (!_shouldStayConnected) break;
+      if (!_shouldStayConnected || generation != _generation) break;
       try {
         var restarted = false;
         await _serializeCoreOperation(() async {
-          if (!_shouldStayConnected) return;
+          if (!_shouldStayConnected || generation != _generation) return;
           if (Platform.isMacOS &&
               (settings.connectionMode == 'tun' ||
                   settings.connectionMode == 'mixed')) {
@@ -973,11 +916,13 @@ end try
         }
         break;
       } on Object catch (error) {
+        if (generation != _generation) return;
         _lastError = _formatStartError(error);
         _writeLifecycleLog(
             'Повторный запуск $_restartCount не удался: $_lastError');
       }
     }
+    if (generation != _generation) return;
     _recoveryInProgress = false;
     if (_shouldStayConnected) {
       _shouldStayConnected = false;
@@ -1040,6 +985,7 @@ end try
   Future<void> disconnect() => _serializeCoreOperation(_disconnect);
 
   Future<void> _disconnect() async {
+    _generation++;
     _shouldStayConnected = false;
     _initializing = false;
     _macElevatedMonitor?.cancel();
@@ -1056,7 +1002,14 @@ end try
         await process.exitCode.timeout(const Duration(seconds: 2));
       } on TimeoutException {
         process.kill(ProcessSignal.sigkill);
-        await process.exitCode.timeout(const Duration(seconds: 2));
+        try {
+          await process.exitCode.timeout(const Duration(seconds: 2));
+        } on TimeoutException {
+          _process = process;
+          _state = VpnState.error;
+          _lastError = 'Не удалось подтвердить завершение ядра $name.';
+          rethrow;
+        }
       }
       _runningCores.remove(this);
     }
@@ -1398,8 +1351,8 @@ end try
       }
       return result;
     }
-    final initialRouting = SplitRoutingPlan.fromSettings(settings);
-    if (initialRouting.targets.hasApps && !Platform.isAndroid) {
+    final routing = SplitRoutingPlan.fromSettings(settings);
+    if (routing.targets.hasApps && !Platform.isAndroid) {
       throw const FormatException(
           'app:<package> маршрутизация доступна только в Android Sing-box TUN.');
     }
@@ -1556,7 +1509,6 @@ end try
           if (q['host'] != null) 'host': q['host'],
         };
       if (p.network == 'quic') outbound['transport'] = {'type': 'quic'};
-      final routing = SplitRoutingPlan.fromSettings(settings);
       final rawExclusions = p.raw['_tunExcludeAddresses'];
       final routeExclusions = rawExclusions is List
           ? rawExclusions.map((value) => value.toString()).toList()
@@ -1564,7 +1516,7 @@ end try
       // Resolve the VPN endpoint directly: resolving it through its own
       // outbound creates a DNS bootstrap cycle before a tunnel can connect.
       outbound['domain_resolver'] = {'server': 'endpoint-resolver'};
-      final dnsConfig = _singBoxDnsConfig();
+      final dnsConfig = _singBoxDnsConfig(routing);
       return {
         'log': {
           'level': settings.logLevel == 'warning' ? 'warn' : settings.logLevel
@@ -1623,6 +1575,8 @@ end try
             },
             ...routing.singBoxRules,
           ],
+          if (routing.targets.hasDomains || routing.blocked.hasDomains)
+            'rule_set': routing.singBoxRuleSets,
           'final': routing.finalOutbound
         }
       };
@@ -1766,7 +1720,6 @@ end try
       if (settings.tlsFragmentEnabled && usesTls)
         'dialerProxy': 'ghostbox-fragment',
     };
-    final routing = SplitRoutingPlan.fromSettings(settings);
     final rules = <Map<String, dynamic>>[
       if (settings.connectionMode == 'tun' ||
           settings.connectionMode == 'mixed')
@@ -1795,7 +1748,7 @@ end try
       },
       ...routing.xrayRules,
     ];
-    final dnsServers = _xrayDnsServers(p.address);
+    final dnsServers = _xrayDnsServers(p.address, routing);
     return {
       'log': {'loglevel': settings.logLevel},
       'dns': {
@@ -1909,8 +1862,7 @@ end try
     };
   }
 
-  Map<String, dynamic> _singBoxDnsConfig() {
-    final routing = SplitRoutingPlan.fromSettings(settings);
+  Map<String, dynamic> _singBoxDnsConfig(SplitRoutingPlan routing) {
     final hasSplit = routing.targets.hasDomains || routing.targets.hasApps;
     final defaultDetour = hasSplit
         ? routing.finalOutbound
@@ -1940,7 +1892,7 @@ end try
     final dnsRules = <Map<String, dynamic>>[
       if (routing.blocked.hasDomains)
         {
-          ...routing.blocked.singBoxDomains,
+          'rule_set': [SplitRoutingPlan.blockedDomainTag],
           'action': 'predefined',
           'rcode': 'NXDOMAIN'
         },
@@ -1957,7 +1909,7 @@ end try
         },
       if (routing.matchedOutbound == 'direct' && routing.targets.hasDomains)
         {
-          ...routing.targets.singBoxDomains,
+          'rule_set': [SplitRoutingPlan.splitDomainTag],
           'query_type': [28],
           'action': 'predefined',
           'rcode': 'NOERROR',
@@ -1982,21 +1934,21 @@ end try
       // and populate the domain/IP reverse map used by TUN routing.
       if (routing.targets.hasDomains)
         {
-          ...routing.targets.singBoxDomains,
+          'rule_set': [SplitRoutingPlan.splitDomainTag],
           'query_type': [1, 28],
           'action': 'route',
           'server': 'fakeip',
         },
       if (routing.targets.hasDomains && settings.dns == 'combined')
         {
-          ...routing.targets.singBoxDomains,
+          'rule_set': [SplitRoutingPlan.splitDomainTag],
           'query_type': [28],
           'action': 'route',
           'server': tag('google', splitDetour),
         },
       if (routing.targets.hasDomains)
         {
-          ...routing.targets.singBoxDomains,
+          'rule_set': [SplitRoutingPlan.splitDomainTag],
           'action': 'route',
           'server': tag(settings.dns == 'combined' ? 'cloudflare' : 'resolver',
               splitDetour),
@@ -2102,8 +2054,8 @@ end try
     ];
   }
 
-  List<Map<String, dynamic>> _xrayDnsServers(String endpointHost) {
-    final routing = SplitRoutingPlan.fromSettings(settings);
+  List<Map<String, dynamic>> _xrayDnsServers(
+      String endpointHost, SplitRoutingPlan routing) {
     final split = routing.targets.hasDomains;
     final defaultDetour = split
         ? routing.finalOutbound
@@ -2201,19 +2153,71 @@ end try
   }
 }
 
-Map<String, dynamic> _buildConfigInBackground(Map<String, Object?> message) {
+(String, bool) _buildConfigInBackground(
+    (String, ServerProfile, CoreSettings) input) {
+  final (name, profile, settings) = input;
   final backend = CoreProcessBackend(
-    name: message['name']! as String,
+    name: name,
     executable: '',
     configPath: '',
-  )..settings = CoreSettings.fromJson(
-      Map<String, dynamic>.from(message['settings']! as Map),
-    );
-  backend.settings = backend.settings.copyWith(
-    adBlockDomains: (message['adBlockDomains']! as List).cast<String>(),
-  );
-  final profile = ServerProfile.fromJson(
-    Map<String, dynamic>.from(message['profile']! as Map),
-  );
-  return backend.makeConfig(profile);
+  )..settings = settings;
+  final config = backend.makeConfig(profile);
+  final inbounds = config['inbounds'] as List;
+  final hasLocalListener = inbounds.whereType<Map>().any((inbound) =>
+      inbound['tag'] == 'local' &&
+      inbound['listen'] == '127.0.0.1' &&
+      (inbound['protocol'] == 'socks' || inbound['type'] == 'mixed'));
+  return (jsonEncode(config), hasLocalListener);
+}
+
+List<(int, String)> _linuxOrphanCandidates(Object? _) {
+  final env = Platform.environment;
+  final home = env['HOME'];
+  final override = env['GHOSTBOX_VENDOR_DIR'];
+  final releaseRoot =
+      home == null ? null : '$home/.local/opt/ghostbox/releases/';
+  final vendorDirectories = [
+    if (override != null && override.isNotEmpty) '$override/bin',
+    if (home != null) ...[
+      "${env['XDG_DATA_HOME'] ?? '$home/.local/share'}/ghostbox-appimage/vendor/bin",
+      '$home/.local/opt/ghostbox/AppDir/vendor/bin',
+      '$home/.local/opt/ghostbox/vendor/bin',
+    ],
+  ];
+  final corePaths = <String>{};
+  for (final directory in vendorDirectories.toSet()) {
+    for (final name in const ['xray', 'sing-box']) {
+      final core = File('$directory/$name').absolute;
+      corePaths.add(core.path);
+      try {
+        corePaths.add(core.resolveSymbolicLinksSync());
+      } on FileSystemException {
+        // A previously installed core can still have a deleted executable.
+      }
+    }
+  }
+  final matches = <(int, String)>[];
+  final proc = Directory('/proc');
+  if (!proc.existsSync()) return matches;
+  final releaseCore = RegExp(r'^[^/]+/vendor/bin/(xray|sing-box)$');
+  for (final entry in proc.listSync(followLinks: false)) {
+    final pid = int.tryParse(entry.path.split('/').last);
+    if (pid == null || pid <= 1) continue;
+    try {
+      var path = Link('${entry.path}/exe').targetSync();
+      const deleted = ' (deleted)';
+      if (path.endsWith(deleted)) {
+        path = path.substring(0, path.length - deleted.length);
+      }
+      if (corePaths.contains(path) ||
+          (releaseRoot != null &&
+              path.startsWith(releaseRoot) &&
+              releaseCore.hasMatch(path.substring(releaseRoot.length)))) {
+        matches.add((pid, path));
+      }
+    } on FileSystemException {
+      // Unrelated processes can exit or be inaccessible during enumeration.
+    }
+  }
+  return matches;
 }

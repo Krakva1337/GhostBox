@@ -8,6 +8,13 @@ import 'windows_elevation.dart';
 class WindowsCoreLifecycle {
   static const _channel = MethodChannel('app.ghostbox.ghostbox/core_lifecycle');
 
+  static Future<bool> tunnelUp() async =>
+      await _channel.invokeMethod<bool>('tunnelUp') == true;
+
+  static Future<bool> tunnelRoute(String address) async =>
+      await _channel.invokeMethod<bool>('tunnelRoute', {'address': address}) ==
+      true;
+
   static Future<ProcessResult> _runPowerShell(
     String script, {
     required Duration timeout,

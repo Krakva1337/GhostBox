@@ -37,6 +37,16 @@ class SplitRoutingPlan {
   bool get hasDirectIpv6Fallback =>
       matchedOutbound == 'direct' && finalOutbound == 'proxy';
 
+  static const splitDomainTag = 'ghostbox-split-domains';
+  static const blockedDomainTag = 'ghostbox-blocked-domains';
+
+  List<Map<String, dynamic>> get singBoxRuleSets => [
+        if (targets.hasDomains)
+          {'tag': splitDomainTag, 'rules': targets.singBoxDomainMatchers},
+        if (blocked.hasDomains)
+          {'tag': blockedDomainTag, 'rules': blocked.singBoxDomainMatchers},
+      ];
+
   List<Map<String, dynamic>> get singBoxRules => [
         // FakeIP's synthetic ranges are resolved during TUN pre-match before
         // any domain selector. This is required by sing-box 1.14.3 for L3
@@ -46,7 +56,11 @@ class SplitRoutingPlan {
             'ip_cidr': ['198.18.0.0/15', 'fc00::/18'],
             'action': 'resolve',
           },
-        if (blocked.hasDomains) {...blocked.singBoxDomains, 'action': 'reject'},
+        if (blocked.hasDomains)
+          {
+            'rule_set': [blockedDomainTag],
+            'action': 'reject'
+          },
         // Package identity is available during TUN pre-match and wins over
         // hostname and IP rules, as requested by the shared policy order.
         if (targets.hasApps && hasDirectIpv6Fallback)
@@ -66,12 +80,17 @@ class SplitRoutingPlan {
           {'action': 'sniff', 'timeout': '300ms'},
         if (targets.hasDomains && hasDirectIpv6Fallback)
           {
-            ...targets.singBoxDomains,
+            'rule_set': [splitDomainTag],
             'ip_version': 6,
             'action': 'route',
             'outbound': finalOutbound,
           },
-        if (targets.hasDomains) ...targets.singBoxDomainRules(matchedOutbound),
+        if (targets.hasDomains)
+          {
+            'rule_set': [splitDomainTag],
+            'action': 'route',
+            'outbound': matchedOutbound
+          },
         // Explicit resolution is needed when SOCKS/HTTP supplied a host name
         // but the user's rule is a CIDR. This runs after domain rules so it
         // never changes the result of a more specific domain decision.
@@ -125,10 +144,10 @@ class RouteTargets {
     final subdomains = <String>{};
     final cidrs = <String>{};
     for (final input in entries) {
-      final exactOnly = input.trim().toLowerCase().startsWith('full:');
-      final value = CoreSettings.normalizeRoutePattern(
-          exactOnly ? input.trim().substring(5) : input);
-      if (!CoreSettings.isValidRoutePattern(value)) {
+      final normalized = CoreSettings.normalizeRoutePattern(input);
+      final exactOnly = normalized.startsWith('full:');
+      final value = exactOnly ? normalized.substring(5) : normalized;
+      if (!CoreSettings.isValidNormalizedRoutePattern(value)) {
         throw FormatException('Некорректное правило маршрутизации: $input');
       }
       if (value.startsWith('app:')) {
@@ -137,11 +156,11 @@ class RouteTargets {
               'full: несовместим с селектором приложения: $input');
         }
         appPackages.add(value.substring(4));
-      } else if (CoreSettings.isIpRoute(value)) {
+      } else if (CoreSettings.isNormalizedIpRoute(value)) {
         if (exactOnly) {
           throw FormatException('full: применяется только к доменам: $input');
         }
-        cidrs.add(CoreSettings.routeIp(value));
+        cidrs.add(CoreSettings.normalizedRouteIp(value));
       } else if (exactOnly) {
         if (value.startsWith('*.')) {
           throw FormatException('full: несовместим с маской: $input');
@@ -153,6 +172,9 @@ class RouteTargets {
         suffixes.add(value);
       }
     }
+    // A bare domain already matches its subdomains and exact spelling.
+    subdomains.removeAll(suffixes);
+    exact.removeAll(suffixes);
     List<String> sorted(Set<String> values) =>
         List.unmodifiable(values.toList()..sort());
     return RouteTargets._(sorted(appPackages), sorted(exact), sorted(suffixes),
@@ -168,33 +190,14 @@ class RouteTargets {
       exact.isNotEmpty || suffixes.isNotEmpty || subdomains.isNotEmpty;
   bool get hasApps => appPackages.isNotEmpty;
 
-  Map<String, dynamic> get singBoxDomains => {
-        if (exact.isNotEmpty) 'domain': exact,
-        if (suffixes.isNotEmpty || subdomains.isNotEmpty)
-          'domain_suffix': [...suffixes, ...subdomains.map((e) => '.$e')],
-      };
-
   Map<String, dynamic> get singBoxApps =>
       appPackages.isEmpty ? const {} : {'package_name': appPackages};
 
-  List<Map<String, dynamic>> singBoxDomainRules(String outbound) => [
-        if (exact.isNotEmpty)
+  List<Map<String, dynamic>> get singBoxDomainMatchers => [
+        if (exact.isNotEmpty) {'domain': exact},
+        if (suffixes.isNotEmpty || subdomains.isNotEmpty)
           {
-            'domain': exact,
-            'action': 'route',
-            'outbound': outbound,
-          },
-        if (suffixes.isNotEmpty)
-          {
-            'domain_suffix': suffixes,
-            'action': 'route',
-            'outbound': outbound,
-          },
-        if (subdomains.isNotEmpty)
-          {
-            'domain_suffix': subdomains.map((e) => '.$e').toList(),
-            'action': 'route',
-            'outbound': outbound,
+            'domain_suffix': [...suffixes, ...subdomains.map((e) => '.$e')]
           },
       ];
 

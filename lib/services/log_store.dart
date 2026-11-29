@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 /// Shared bounded journal for application and core output.
 /// Writes are serialized because both the UI and core processes append to it.
@@ -116,32 +117,10 @@ class GhostBoxLogStore {
   Future<void> _compact() async {
     final log = await file();
     if (!await log.exists()) return;
-    final text = await log.readAsString();
-    final retained = _retainConnectionBlocks(text, _retainedConnections);
-    await log.writeAsString(_trimToMaxSize(retained), flush: true);
-  }
-
-  String _retainConnectionBlocks(String text, int count) {
-    if (text.isEmpty) return text;
-    final lines = text.split('\n');
-    final starts = <int>[];
-    for (var i = 0; i < lines.length; i++) {
-      if (lines[i].contains('  Подключение: ')) starts.add(i);
-    }
-    if (starts.length <= count) return text;
-    if (count == 0) return '';
-    return '${lines.skip(starts[starts.length - count]).join('\n')}';
-  }
-
-  String _trimToMaxSize(String text) {
-    final lines = text.split('\n');
-    var bytes = utf8.encode(text).length;
-    var first = 0;
-    while (bytes > _maxBytes && first < lines.length - 1) {
-      bytes -= utf8.encode('${lines[first]}\n').length;
-      first++;
-    }
-    return lines.skip(first).join('\n');
+    final path = log.path;
+    final limit = _maxBytes;
+    final connections = _retainedConnections;
+    await Isolate.run(() => _compactJournal(path, limit, connections));
   }
 
   Future<void> _enqueue(Future<void> Function() work) {
@@ -154,4 +133,27 @@ class GhostBoxLogStore {
     });
     return _queue;
   }
+}
+
+Future<void> _compactJournal(String path, int maxBytes, int connections) async {
+  final log = File(path);
+  final original = await log.readAsString();
+  final lines = original.split('\n');
+  var first = 0;
+  var seen = 0;
+  for (var i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].contains('  Подключение: ')) continue;
+    seen++;
+    if (seen == connections) first = i;
+    if (seen > connections) break;
+  }
+  if (seen <= connections) first = 0;
+  var bytes = 0;
+  for (var i = lines.length - 1; i >= first; i--) {
+    bytes += utf8.encode(lines[i]).length + (i < lines.length - 1 ? 1 : 0);
+    if (bytes <= maxBytes) continue;
+    first = i + 1;
+    break;
+  }
+  if (first > 0) await log.writeAsString(lines.skip(first).join('\n'));
 }

@@ -40,7 +40,11 @@ class TrafficStats {
   static const _androidChannel = MethodChannel('app.ghostbox.ghostbox/vpn');
   Map<String, DailyTraffic> _days = <String, DailyTraffic>{};
   TrafficCounters? _previous;
-  DateTime? _previousAt;
+  final _clock = Stopwatch()..start();
+  int? _previousAt;
+  bool _sampling = false;
+  bool _dirty = false;
+  int _lastSave = 0;
   double receivedPerSecond = 0;
   double sentPerSecond = 0;
   double peakReceivedPerSecond = 0;
@@ -69,7 +73,31 @@ class TrafficStats {
     }
   }
 
-  Future<void> sample(SharedPreferences preferences) async {
+  Future<void> sample(SharedPreferences preferences,
+      {bool flush = false}) async {
+    if (_sampling) return;
+    _sampling = true;
+    try {
+      await _sample();
+      final now = _clock.elapsedMicroseconds;
+      if (_dirty && (flush || now - _lastSave >= 15000000)) {
+        await preferences.setString(
+          _storageKey,
+          jsonEncode(
+            {
+              for (final entry in _days.entries) entry.key: entry.value.toJson()
+            },
+          ),
+        );
+        _lastSave = now;
+        _dirty = false;
+      }
+    } finally {
+      _sampling = false;
+    }
+  }
+
+  Future<void> _sample() async {
     final current = await readCounters();
     final now = DateTime.now();
     available = current != null;
@@ -83,10 +111,11 @@ class TrafficStats {
     final previous = _previous;
     final previousAt = _previousAt;
     _previous = current;
-    _previousAt = now;
+    final monotonicNow = _clock.elapsedMicroseconds;
+    _previousAt = monotonicNow;
     if (previous == null || previousAt == null) return;
 
-    final elapsed = now.difference(previousAt).inMicroseconds / 1000000;
+    final elapsed = (monotonicNow - previousAt) / 1000000;
     if (elapsed <= 0 ||
         current.received < previous.received ||
         current.sent < previous.sent) {
@@ -107,21 +136,19 @@ class TrafficStats {
     if (received == 0 && sent == 0) return;
 
     final key = _dayKey(now);
+    final newDay = !_days.containsKey(key);
+    _dirty = true;
     _days[key] = (_days[key] ?? const DailyTraffic()).add(
       received: received,
       sent: sent,
     );
+    if (!newDay) return;
     final cutoff = now.subtract(const Duration(days: 90));
     _days.removeWhere((day, _) {
       final parsed = DateTime.tryParse(day);
       return parsed == null ||
           parsed.isBefore(DateTime(cutoff.year, cutoff.month, cutoff.day));
     });
-    await preferences.setString(
-      _storageKey,
-      jsonEncode(
-          {for (final entry in _days.entries) entry.key: entry.value.toJson()}),
-    );
   }
 
   Future<TrafficCounters?> readCounters() async {
@@ -206,17 +233,11 @@ class TrafficStats {
   }
 
   Future<TrafficCounters?> _windowsTunnelCounters() async {
-    final result = await Process.run('powershell.exe', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      "Get-NetAdapterStatistics -Name 'ghostbox0' -ErrorAction SilentlyContinue | Select-Object ReceivedBytes,SentBytes | ConvertTo-Json -Compress",
-    ]).timeout(const Duration(seconds: 3));
-    if (result.exitCode != 0 || '${result.stdout}'.trim().isEmpty) return null;
-    final decoded = jsonDecode('${result.stdout}');
-    if (decoded is! Map) return null;
-    final received = int.tryParse('${decoded['ReceivedBytes']}');
-    final sent = int.tryParse('${decoded['SentBytes']}');
+    const channel = MethodChannel('app.ghostbox.ghostbox/core_lifecycle');
+    final counters =
+        await channel.invokeMapMethod<String, int>('tunnelCounters');
+    final received = counters?['received'];
+    final sent = counters?['sent'];
     if (received == null || sent == null) return null;
     return TrafficCounters(received: received, sent: sent);
   }
