@@ -147,8 +147,11 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $manifest)) {
             throw 'Could not inspect the embedded GhostBox application manifest.'
           }
-          if ((Get-Content -Raw $manifest) -notmatch 'requestedExecutionLevel[^>]+level="requireAdministrator"') {
-            throw 'GhostBox.exe does not request administrator rights for TUN support.'
+          # GhostBox starts unelevated and asks for UAC only when the user
+          # enables TUN/firewall features. Requiring elevation in the app
+          # manifest would prompt on every launch.
+          if ((Get-Content -Raw $manifest) -notmatch 'requestedExecutionLevel[^>]+level="asInvoker"') {
+            throw 'GhostBox.exe must start asInvoker and request UAC only for privileged operations.'
           }
           $crtDlls = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')
           if (-not (Test-Path $wintun)) { throw "Missing bundled TUN runtime: $wintun" }

@@ -5,13 +5,13 @@ on:
   workflow_call:
     secrets:
       GHOSTBOX_ANDROID_KEYSTORE_BASE64:
-        required: true
+        required: false
       GHOSTBOX_ANDROID_KEY_ALIAS:
-        required: true
+        required: false
       GHOSTBOX_ANDROID_STORE_PASSWORD:
-        required: true
+        required: false
       GHOSTBOX_ANDROID_KEY_PASSWORD:
-        required: true
+        required: false
 
 permissions:
   contents: read
@@ -40,26 +40,35 @@ jobs:
         run: |
           for _ in {1..50}; do echo y; done | sdkmanager --licenses
           sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
-      - name: Build and verify signed APK
+      - name: Build and verify APK
         env:
           GHOSTBOX_ANDROID_KEYSTORE_BASE64: ${{ secrets.GHOSTBOX_ANDROID_KEYSTORE_BASE64 }}
-          GHOSTBOX_ANDROID_STORE_PASSWORD: ${{ secrets.GHOSTBOX_ANDROID_STORE_PASSWORD }}
+          GHOSTBOX_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.GHOSTBOX_ANDROID_STORE_PASSWORD }}
           GHOSTBOX_ANDROID_KEY_ALIAS: ${{ secrets.GHOSTBOX_ANDROID_KEY_ALIAS }}
           GHOSTBOX_ANDROID_KEY_PASSWORD: ${{ secrets.GHOSTBOX_ANDROID_KEY_PASSWORD }}
         run: |
-          if [[ -z "$GHOSTBOX_ANDROID_KEYSTORE_BASE64" || -z "$GHOSTBOX_ANDROID_STORE_PASSWORD" ||
-                -z "$GHOSTBOX_ANDROID_KEY_ALIAS" || -z "$GHOSTBOX_ANDROID_KEY_PASSWORD" ]]; then
-            echo 'Configure all four Android release signing secrets to build an installable APK.' >&2
+          configured=0
+          for name in GHOSTBOX_ANDROID_KEYSTORE_BASE64 GHOSTBOX_ANDROID_KEYSTORE_PASSWORD \
+                      GHOSTBOX_ANDROID_KEY_ALIAS GHOSTBOX_ANDROID_KEY_PASSWORD; do
+            if [[ -n "${!name}" ]]; then configured=$((configured + 1)); fi
+          done
+
+          if [[ "$configured" -ne 0 && "$configured" -ne 4 ]]; then
+            echo 'Android release signing is partially configured; set all four signing secrets or remove them all.' >&2
             exit 1
           fi
 
-          umask 077
-          export GHOSTBOX_ANDROID_KEYSTORE_FILE
-          GHOSTBOX_ANDROID_KEYSTORE_FILE="$(mktemp "$RUNNER_TEMP/ghostbox-release.XXXXXX")"
-          trap 'rm -f -- "$GHOSTBOX_ANDROID_KEYSTORE_FILE"' EXIT
-          printf '%s' "$GHOSTBOX_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$GHOSTBOX_ANDROID_KEYSTORE_FILE"
-          unset GHOSTBOX_ANDROID_KEYSTORE_BASE64
-          umask 022
+          if [[ "$configured" -eq 4 ]]; then
+            umask 077
+            export GHOSTBOX_ANDROID_KEYSTORE_FILE
+            GHOSTBOX_ANDROID_KEYSTORE_FILE="$(mktemp "$RUNNER_TEMP/ghostbox-release.XXXXXX")"
+            trap 'rm -f -- "$GHOSTBOX_ANDROID_KEYSTORE_FILE"' EXIT
+            printf '%s' "$GHOSTBOX_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$GHOSTBOX_ANDROID_KEYSTORE_FILE"
+            unset GHOSTBOX_ANDROID_KEYSTORE_BASE64
+            umask 022
+          else
+            echo 'Android release signing secrets are absent; building an installable APK with the standard debug key. It cannot update an APK signed with the release key.' >&2
+          fi
 
           ./tool/build_android.sh
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs \
